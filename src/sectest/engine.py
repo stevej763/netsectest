@@ -24,6 +24,7 @@ SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.r
 INTENSITIES = ("gentle", "normal", "thorough")
 SCHEDULE_DEFAULT = {"enabled": False, "weekday": 6, "time": "03:00", "checks": list(SCANNERS),
                     "targets": [], "intensity": "normal"}
+HEARTBEAT = 15  # seconds between progress lines in the log
 _LATE = timedelta(hours=6)  # a weekly run missed by more than this (machine off) waits for the next week
 
 
@@ -158,7 +159,7 @@ class Engine:
             self._monitor = Monitor()
             self._current = {
                 "id": run_id, "kind": kind, "finding": only, "intensity": intensity, "targets": targets,
-                "stopping": False, "log": deque(maxlen=200), "t0": time.monotonic(),
+                "stopping": False, "log": deque(maxlen=500), "t0": time.monotonic(),
                 "checks": [{"name": c, "status": "queued", "label": "Queued", "fraction": 0.0, "error": ""}
                            for c in checks]}
             self._thread = threading.Thread(target=self._work, args=(run_id, cfg, scope, only), daemon=True)
@@ -167,6 +168,7 @@ class Engine:
 
     # --------------------------------------------------------------- worker
     def _say(self, text: str) -> None:
+        text = "".join(c if c.isprintable() else "?" for c in text)  # names come from the network
         log.info("%s", text)
         with self._lock:
             if self._current:
@@ -179,12 +181,20 @@ class Engine:
         assert stopper is not None
         results: list[ScanResult] = []
         status, diff = "failed", {"new": 0, "fixed": 0, "unchanged": 0, "new_ids": []}
+        self._say(f"{cur['kind']} {'of' if only else 'scan of'} {', '.join(cur['targets'])}"
+                  + (f", {cur['intensity']} intensity" if cur["intensity"] else ""))
+        said = 0.0
         try:
             for check in cur["checks"]:
                 def on_progress(fraction: float, label: str, check=check) -> None:
+                    nonlocal said
                     with self._lock:
                         check["fraction"] = max(check["fraction"], min(fraction, 0.99))
                         check["label"] = label or "Scanning"
+                        percent = round(100 * check["fraction"])
+                    if time.monotonic() - said >= HEARTBEAT:
+                        said = time.monotonic()
+                        self._say(f"{check['name']} {percent}%: {check['label']}")
 
                 if stopper.stopped:
                     check.update(status="stopped", label="Stopped")
@@ -192,6 +202,7 @@ class Engine:
                 with self._lock:
                     check.update(status="running", label="Starting")
                 self._say(f"{check['name']} scan started")
+                said = time.monotonic()
                 stopper._on_progress, stopper._on_log = on_progress, self._say
                 try:
                     res = self.scanners[check["name"]](cfg, scope, monitor=stopper)
@@ -213,6 +224,10 @@ class Engine:
             saved = [{k: c[k] for k in ("name", "status", "error", "label")} for c in cur["checks"]]
             try:
                 diff = self.store.finish_run(run_id, status, saved, results, only)
+                for f in filter(None, map(self.store.finding, diff["new_ids"])):
+                    self._say(f"new finding [{f['severity']}] {f['title']} ({f['target']})")
+                self._say(f"finished ({status}) in {int(time.monotonic() - cur['t0'])}s: {diff['new']} new, "
+                          f"{diff['fixed']} fixed, {diff['unchanged']} unchanged")
                 if only:
                     self._finish_retest(run_id, only, saved[0])
             except Exception:

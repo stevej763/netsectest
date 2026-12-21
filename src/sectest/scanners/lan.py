@@ -55,7 +55,9 @@ def run(cfg: dict, scope: Scope, monitor: Monitor | None = None) -> ScanResult:
                 "or list single addresses as targets.")
     res.data["discovery_command"] = " ".join(cmd)
     res.data["live_hosts"] = len(up)
-    monitor.log(f"{len(up)} live hosts found")
+    monitor.log(f"{len(up)} live host{'' if len(up) == 1 else 's'} found")
+    for h in up:
+        monitor.log("  " + " ".join(filter(None, [h.address, *h.hostnames[:1], h.mac, h.vendor and f"({h.vendor})"])))
 
     # 2. ports + versions on live hosts only
     hosts: list[nmap.Host] = []

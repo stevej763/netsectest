@@ -113,7 +113,7 @@ class _Watcher:
     """
 
     def __init__(self, monitor: Monitor, hosts: int = 0) -> None:
-        self.monitor, self.hosts, self.done, self.address = monitor, hosts, 0, ""
+        self.monitor, self.hosts, self.done, self.address, self.open = monitor, hosts, 0, "", 0
 
     def _progress(self, task: str, fraction: float) -> None:
         if not self.hosts:  # host discovery: a single pass
@@ -126,14 +126,22 @@ class _Watcher:
     def feed(self, line: str) -> None:
         if m := _BEGIN.search(line):
             self._progress(m[1], 0)
+            if m[1] != "NSE":  # nmap's name for a step that does nothing here, as scripts are off
+                last = min(self.done + HOST_GROUP, self.hosts)
+                self.monitor.log(f"{m[1].rstrip('.')} started" + (f", hosts {self.done + 1}-{last} of {self.hosts}" if last > 1 else ""))
         if m := _PROGRESS.search(line):
             self._progress(m[1], float(m[2]) / 100)
         if "<host " in line:
             self.done += 1
+            self.open = 0
         if m := _ADDR.search(line):
             self.address = m[1]
         for m in _OPEN.finditer(line):
+            self.open += 1
             self.monitor.log(f"{self.address} {m[2]}/{m[1]} open {m[3] or ''}".rstrip())
+        if "</host>" in line and self.hosts:
+            self.monitor.log(f"{self.address} finished, {self.open} open port{'' if self.open == 1 else 's'} "
+                             f"({self.done} of {self.hosts})")
 
 
 def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None, hosts: int = 0) -> str:
@@ -141,6 +149,8 @@ def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None, hos
         raise RuntimeError("nmap is not installed (it is included in the Docker image)")
     monitor = monitor or Monitor()
     monitor.check()
+    shown = " ".join(cmd)
+    monitor.log("running " + (shown if len(shown) < 200 else f"{shown[:120]} ... {shown[-60:]}"))
     timed_out = threading.Event()
     with tempfile.TemporaryFile("w+") as err:
         # nmap only reports progress when it has a terminal, so give it a private one that nobody types into

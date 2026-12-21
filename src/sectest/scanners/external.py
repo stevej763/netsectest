@@ -70,6 +70,7 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
     ip = str(ext.get("public_ip") or "auto")
     if ip == "auto":
         ip = detect_public_ip(client)
+        monitor.log(f"your public IP is {ip}")
         res.data["public_ip_detected"] = ip
     scope.require(ip)  # auto-detected IP must still be on the allowlist
     # the dashboard narrows a run to the IPs the user listed; a changed WAN address must not slip past that
@@ -91,7 +92,10 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
 
     if ext.get("use_internetdb", True):
         try:
-            res.findings += internetdb_findings(ip, internetdb(client, ip), expected)
+            monitor.log("asking Shodan InternetDB what it knows about this IP")
+            info = internetdb(client, ip)
+            monitor.log(f"Shodan has seen ports {info.get('ports')}" if info else "Shodan has no record of this IP")
+            res.findings += internetdb_findings(ip, info, expected)
             res.data["internetdb_checked"] = True
         except httpx.HTTPError as e:
             res.errors.append(f"internetdb lookup failed: {e}")

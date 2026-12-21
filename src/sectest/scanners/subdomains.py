@@ -165,7 +165,9 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
         wildcards: set[str] = set()
         if sub.get("use_crtsh", True):
             try:
+                monitor.log(f"looking up {domain} in certificate logs (crt.sh)")
                 ct_names, wildcards = parse_crtsh(crtsh(client, domain), domain)
+                monitor.log(f"certificate logs list {len(ct_names)} names")
             except (httpx.HTTPError, ValueError) as e:
                 res.errors.append(f"crt.sh lookup for {domain} failed: {e}")
         wc_ips = wildcard_ips(resolver, domain)
@@ -177,6 +179,7 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
                 names.setdefault(f"{w}.{domain}", False)
         names.setdefault(domain, domain in ct_names)
 
+        monitor.log(f"checking DNS for {len(names)} names under {domain}")
         records = {}
         checked = [f"*.{domain}"]  # names we got a definite answer for
         for n, (name, from_ct) in enumerate(sorted(names.items())):
@@ -191,6 +194,8 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
             if not from_ct and rec["status"] != "ok" and rec["status"] != "dangling_cname":
                 continue
             records[name] = rec
+            answer = ", ".join(rec["a"] + rec.get("aaaa", [])) if rec["status"] == "ok" else rec["status"]
+            monitor.log(f"{name} -> {answer}")
             res.findings += classify(name, rec, proxy_ips, from_ct)
         if wc_ips:
             res.findings.append(Finding("subdomains.wildcard_dns", Severity.INFO, f"*.{domain}",

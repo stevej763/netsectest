@@ -156,3 +156,19 @@ def test_timeout(monkeypatch):
     monkeypatch.setattr(nmap.shutil, "which", lambda _: "/bin/true")
     with pytest.raises(RuntimeError, match="timed out"):
         nmap.run(["sleep", "20"], timeout=0.2)
+
+
+def test_log_tells_the_story_and_is_safe_to_print(make):
+    said = []
+
+    def noisy(cfg, scope, monitor):
+        monitor.log("evil\x1b[2Jhost")
+        return ScanResult("lan", "", "", {"live_hosts": 1}, [REDIS])
+    e = make(lan=noisy)
+    say = e._say
+    e._say = lambda text: (say(text), said.extend(list(e._current["log"])[-1:]))
+    e.start_scan(["lan"], [])
+    e.wait(5)
+    text = "\n".join(said)
+    assert "evil?[2Jhost" in text and "\x1b" not in text
+    assert "new finding [high] redis 6379 open" in text and "1 new, 0 fixed" in text
