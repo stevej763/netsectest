@@ -45,9 +45,16 @@ see the real LAN (ARP discovery, MAC vendors, SYN scans). Reports are written to
 `./reports/scan-<timestamp>.json` and `./reports/latest.json`, and the history to
 `./reports/sectest.db`.
 
-On a Mac, Docker Desktop's host networking is off by default and works only at the
-TCP/UDP level, so there is no ARP discovery or MAC vendor lookup. Run real scans from
-a Linux machine on your network.
+**On a Mac (Docker Desktop):** host networking is off by default, so the dashboard port is
+not reachable. Add this line to `.env` to publish it on localhost instead, then run
+`docker compose up -d`:
+
+```
+COMPOSE_FILE=docker-compose.yml:docker-compose.mac.yml
+```
+
+LAN scans from Docker Desktop go through its NAT: no ARP discovery or MAC vendors, and host
+discovery can be wrong. Run real scans from a Linux machine on your network.
 
 Useful flags: `--min-severity info` to show everything, `--fail-on high` to exit
 2 when anything high or worse is found (handy for cron or CI).

@@ -1,0 +1,8 @@
+# For Docker Desktop (Mac/Windows): publishes the dashboard port instead of using host networking.
+# Use it by adding this line to .env, then run docker compose as normal:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.mac.yml
+services:
+  sectest:
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:8787:8787"   # this computer only
