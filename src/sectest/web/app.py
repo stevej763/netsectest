@@ -314,7 +314,7 @@ def serve(config_path: str, host: str, port: int) -> int:
     store = Store(report_dir(load_config(config_path)) / "sectest.db")
     engine = Engine(config_path, store)
     engine.run_scheduler()
-    print(f"dashboard on http://{'localhost' if is_loopback(host) else host}:{port}")
+    print(f"dashboard on http://{'localhost' if is_loopback(host) else host}:{port}", flush=True)
     try:
         uvicorn.run(create_app(engine, password), host=host, port=port, log_level="warning", proxy_headers=False,
                     server_header=False)
