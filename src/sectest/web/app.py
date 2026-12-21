@@ -13,6 +13,7 @@ import binascii
 import hmac
 import ipaddress
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -306,6 +307,12 @@ def create_app(engine: Engine, password: str | None = None) -> Guard:
 
 def serve(config_path: str, host: str, port: int) -> int:
     import uvicorn
+
+    # scan activity goes to the container log; only our own logger, as httpx would log the alert URL
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    logging.getLogger("sectest").addHandler(handler)
+    logging.getLogger("sectest").setLevel(logging.INFO)
 
     password = os.environ.get("SECTEST_PASSWORD") or None
     if not password and not is_loopback(host):

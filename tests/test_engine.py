@@ -135,11 +135,13 @@ def test_changed_wan_ip_is_refused():
 def test_nmap_stream_reports_progress_and_ports():
     seen, logs = [], []
     m = Monitor(lambda f, label: seen.append((f, label)), logs.append)
-    host = nmap._watch('<taskprogress task="Connect Scan" time="1" percent="43.50" remaining="9" etc="2"/>', m, "")
-    host = nmap._watch('<address addr="192.168.1.31" addrtype="ipv4"/>', m, host)
-    nmap._watch('<port protocol="tcp" portid="6379"><state state="open" reason="syn-ack" reason_ttl="0"/>'
-                '<service name="redis" method="table" conf="3"/></port>', m, host)
-    assert seen == [(pytest.approx(0.261), "Connect Scan")] and logs == ["192.168.1.31 6379/tcp open redis"]
+    w = nmap._Watcher(m, hosts=32)
+    w.feed('<taskprogress task="Connect Scan" time="1" percent="43.50" remaining="9" etc="2"/>')
+    w.feed('<host starttime="1" endtime="2"><status state="up"/>')
+    w.feed('<address addr="192.168.1.31" addrtype="ipv4"/>')
+    w.feed('<port protocol="tcp" portid="6379"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+                '<service name="redis" method="table" conf="3"/></port>')
+    assert seen == [(pytest.approx(0.261 / 2), "Connect Scan, 0 of 32 hosts done")] and logs == ["192.168.1.31 6379/tcp open redis"]
 
 
 def test_stop_kills_the_child(monkeypatch):

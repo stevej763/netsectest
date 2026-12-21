@@ -75,6 +75,7 @@ def build_command(targets: list[str], ports=None, service_versions=True,
         cmd += ["-sn"]
     else:
         cmd += ["-sS" if _is_root() else "-sT", "-Pn"]
+        cmd += ["--min-hostgroup", str(HOST_GROUP), "--max-hostgroup", str(HOST_GROUP)]
         cmd += port_args(ports)
         if service_versions:
             cmd += ["-sV", "--version-intensity", "5"]
@@ -84,6 +85,8 @@ def build_command(targets: list[str], ports=None, service_versions=True,
 def _is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
+
+HOST_GROUP = 16  # hosts port-scanned at once
 
 _BEGIN = re.compile(r'<taskbegin task="([^"]*)"')
 _PROGRESS = re.compile(r'<taskprogress task="([^"]*)"[^>]*percent="([\d.]+)"')
@@ -102,20 +105,38 @@ def _share(task: str, done: float) -> float:
     return 0.6 * done if task.endswith(" Scan") and "Ping" not in task else 0.0
 
 
-def _watch(line: str, monitor: Monitor, host: str) -> str:
-    """Report progress and open ports from one line of nmap's XML stream."""
-    if m := _BEGIN.search(line):
-        monitor.progress(_share(m[1], 0), m[1])
-    if m := _PROGRESS.search(line):
-        monitor.progress(_share(m[1], float(m[2]) / 100), m[1])
-    if m := _ADDR.search(line):
-        host = m[1]
-    for m in _OPEN.finditer(line):
-        monitor.log(f"{host} {m[2]}/{m[1]} open {m[3] or ''}".rstrip())
-    return host
+class _Watcher:
+    """Reports progress and open ports from nmap's XML stream, line by line.
+
+    nmap port-scans hosts in groups and restarts its percentage for each group, so overall
+    progress is counted in finished hosts.
+    """
+
+    def __init__(self, monitor: Monitor, hosts: int = 0) -> None:
+        self.monitor, self.hosts, self.done, self.address = monitor, hosts, 0, ""
+
+    def _progress(self, task: str, fraction: float) -> None:
+        if not self.hosts:  # host discovery: a single pass
+            self.monitor.progress(fraction, task)
+            return
+        group = min(HOST_GROUP, self.hosts - self.done)
+        label = f"{task}, {self.done} of {self.hosts} hosts done" if self.hosts > 1 else task
+        self.monitor.progress((self.done + group * _share(task, fraction)) / self.hosts, label)
+
+    def feed(self, line: str) -> None:
+        if m := _BEGIN.search(line):
+            self._progress(m[1], 0)
+        if m := _PROGRESS.search(line):
+            self._progress(m[1], float(m[2]) / 100)
+        if "<host " in line:
+            self.done += 1
+        if m := _ADDR.search(line):
+            self.address = m[1]
+        for m in _OPEN.finditer(line):
+            self.monitor.log(f"{self.address} {m[2]}/{m[1]} open {m[3] or ''}".rstrip())
 
 
-def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None) -> str:
+def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None, hosts: int = 0) -> str:
     if not shutil.which("nmap"):
         raise RuntimeError("nmap is not installed (it is included in the Docker image)")
     monitor = monitor or Monitor()
@@ -142,12 +163,12 @@ def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None) -> 
         timer.start()
         monitor.attach(proc)
         lines: list[str] = []
-        host = ""
+        watcher = _Watcher(monitor, hosts)
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
                 lines.append(line)
-                host = _watch(line, monitor, host)
+                watcher.feed(line)
             proc.wait()
         finally:
             timer.cancel()
@@ -234,5 +255,5 @@ def scan_with_ports(targets: list[str], always: Iterable[int] = (), **kw) -> tup
     timeout = kw.pop("timeout", 3600)
     monitor = kw.pop("monitor", None)
     cmd = build_command(targets, **kw)
-    xml_text = run(cmd, timeout=timeout, monitor=monitor)
+    xml_text = run(cmd, timeout=timeout, monitor=monitor, hosts=0 if kw.get("ping_only") else len(targets))
     return parse_xml(xml_text), cmd, parse_ports_scanned(xml_text)

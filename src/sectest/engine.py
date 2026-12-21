@@ -167,6 +167,7 @@ class Engine:
 
     # --------------------------------------------------------------- worker
     def _say(self, text: str) -> None:
+        log.info("%s", text)
         with self._lock:
             if self._current:
                 self._current["log"].append(f"{datetime.now():%H:%M:%S} {text}")
@@ -190,6 +191,7 @@ class Engine:
                     continue
                 with self._lock:
                     check.update(status="running", label="Starting")
+                self._say(f"{check['name']} scan started")
                 stopper._on_progress, stopper._on_log = on_progress, self._say
                 try:
                     res = self.scanners[check["name"]](cfg, scope, monitor=stopper)
@@ -197,12 +199,12 @@ class Engine:
                     note = _done_note(res)
                     with self._lock:
                         check.update(status="done", label=note, fraction=1.0, error="; ".join(res.errors))
+                    self._say(f"{check['name']} scan {note[0].lower()}{note[1:]}")
                     for e in res.errors:
                         self._say(f"warning: {e}")
                 except ScanStopped:
                     check.update(status="stopped", label="Stopped")
                 except Exception as e:
-                    log.warning("%s scan failed: %s", check["name"], e)
                     with self._lock:
                         check.update(status="failed", label="Failed", fraction=1.0, error=str(e))
                     self._say(f"{check['name']} failed: {e}")

@@ -1,6 +1,7 @@
 """LAN inventory: host discovery, then port + service version scan of live hosts."""
 from __future__ import annotations
 
+import ipaddress
 from datetime import datetime, timezone
 
 from ..findings import ScanResult
@@ -8,6 +9,19 @@ from ..monitor import Monitor
 from ..scope import Scope
 from . import nmap
 from .rules import ALWAYS_PORTS, lan_findings
+
+
+def _implausible(targets: list[str], up: list[nmap.Host]) -> bool:
+    """Nearly every address in a sizeable range answering means something is answering on their behalf."""
+    for t in targets:
+        try:
+            net = ipaddress.ip_network(t, strict=False)
+        except ValueError:
+            continue  # a hostname
+        live = sum(ipaddress.ip_address(h.address) in net for h in up)
+        if net.num_addresses >= 32 and live >= 0.9 * (net.num_addresses - 2):
+            return True
+    return False
 
 
 def _now() -> str:
@@ -25,9 +39,20 @@ def run(cfg: dict, scope: Scope, monitor: Monitor | None = None) -> ScanResult:
     timeout = int(lan.get("timeout") or 3600)
 
     # 1. discovery
-    live, cmd = nmap.scan(targets, ping_only=True, extra_args=extra,
-                          timeout=timeout, monitor=monitor.stage(0.0, 0.1))
-    up = [h for h in live if h.state == "up" and scope.ip_allowed(h.address)]
+    def discover(args: list[str], start: float, end: float) -> tuple[list[nmap.Host], list[str]]:
+        live, cmd = nmap.scan(targets, ping_only=True, extra_args=args, timeout=timeout, monitor=monitor.stage(start, end))
+        return [h for h in live if h.state == "up" and scope.ip_allowed(h.address)], cmd
+
+    up, cmd = discover(extra, 0.0, 0.05)
+    if _implausible(targets, up):
+        # NAT (Docker Desktop, some VPNs) can answer TCP probes for addresses nobody uses; real pings may get through
+        monitor.log(f"{len(up)} addresses answered, which is not plausible. Trying again with ping only.")
+        up, cmd = discover([*extra, "-PE"], 0.05, 0.1)
+        if _implausible(targets, up):
+            raise RuntimeError(
+                f"{len(up)} addresses answered, so something between this scanner and your LAN is answering for "
+                "devices that don't exist. Docker Desktop does this. Run sectest on a Linux machine on the LAN, "
+                "or list single addresses as targets.")
     res.data["discovery_command"] = " ".join(cmd)
     res.data["live_hosts"] = len(up)
     monitor.log(f"{len(up)} live hosts found")
