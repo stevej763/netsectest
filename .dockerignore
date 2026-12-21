@@ -1,0 +1,6 @@
+.venv
+.git
+reports
+config.yaml
+**/__pycache__
+.pytest_cache

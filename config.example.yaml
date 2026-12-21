@@ -1,0 +1,42 @@
+# Copy to config.yaml and edit. config.yaml is git-ignored.
+#
+# SCOPE: every target the tool touches must match this allowlist.
+# Anything outside it is refused before a single packet is sent.
+scope:
+  networks:
+    - 192.168.1.0/24          # your LAN
+  public_ips:
+    - 203.0.113.10            # your WAN / public IP (leave empty to auto-detect and confirm)
+  domains:
+    - example.com             # your domain(s); subdomains are included
+
+lan:
+  targets:
+    - 192.168.1.0/24
+  # "top" = nmap --top-ports N, or give an explicit list like "22,80,443,8080"
+  ports: top:1000
+  service_versions: true
+  # extra nmap args, e.g. ["-T4"]. Keep it non-destructive.
+  extra_args: ["-T4"]
+
+external:
+  # Your public IP. "auto" looks it up via a public "what is my IP" service
+  # and it must still be inside scope.public_ips.
+  public_ip: auto
+  ports: top:1000
+  # Ports you EXPECT to be open to the internet. Anything else open is flagged high.
+  expected_open: [80, 443, 51820]
+  # Ask Shodan InternetDB (free, no key) what the internet already sees for your IP.
+  use_internetdb: true
+
+subdomains:
+  domains: [example.com]
+  use_crtsh: true
+  bruteforce: true
+  # optional path to a wordlist (one label per line); a small built-in list is used otherwise
+  wordlist: null
+  # Your reverse proxy's public IP(s). Subdomains resolving elsewhere get flagged.
+  proxy_ips: []
+
+report:
+  dir: reports        # inside Docker use /reports

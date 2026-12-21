@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<nmaprun scanner="nmap">
+<host><status state="up"/>
+<address addr="192.168.1.10" addrtype="ipv4"/><address addr="AA:BB:CC:DD:EE:FF" addrtype="mac" vendor="Raspberry Pi"/>
+<hostnames><hostname name="pihole.lan" type="PTR"/></hostnames>
+<ports>
+<port protocol="tcp" portid="22"><state state="open"/><service name="ssh" product="OpenSSH" version="9.2p1"/></port>
+<port protocol="tcp" portid="23"><state state="open"/><service name="telnet"/></port>
+<port protocol="tcp" portid="80"><state state="open"/><service name="http" product="lighttpd"/></port>
+<port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="ssl" product="nginx"/></port>
+<port protocol="tcp" portid="2375"><state state="open"/><service name="docker"/></port>
+<port protocol="tcp" portid="8443"><state state="closed"/><service name="https-alt"/></port>
+</ports></host>
+<host><status state="up"/><address addr="203.0.113.10" addrtype="ipv4"/>
+<ports>
+<port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="ssl"/></port>
+<port protocol="tcp" portid="8080"><state state="open"/><service name="http-proxy"/></port>
+<port protocol="tcp" portid="6379"><state state="open"/><service name="redis"/></port>
+</ports></host>
+</nmaprun>

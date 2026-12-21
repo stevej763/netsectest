@@ -1,0 +1,12 @@
+services:
+  sectest:
+    build: .
+    image: homelab-sectest:latest
+    # host networking so nmap sees the real LAN (ARP discovery, MAC vendors)
+    network_mode: host
+    # SYN scans and raw-packet host discovery need these
+    cap_add: [NET_RAW, NET_ADMIN]
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - ./reports:/reports
+    command: ["scan", "all"]
