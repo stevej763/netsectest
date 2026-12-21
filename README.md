@@ -12,9 +12,11 @@ have put on an allowlist.
 | `external` | nmap scan of your public IP, plus a Shodan InternetDB lookup | any port open to the internet that isn't in `expected_open`, CVEs Shodan associates with your IP |
 | `subdomains` | names from Certificate Transparency (crt.sh) plus a DNS brute force | dangling CNAMEs (takeover risk), private IPs in public DNS, names that skip your reverse proxy, stale names in cert logs |
 
+**Web dashboard:** posture grade, findings with fixes and history, what changed since
+the last scan, one-click re-tests, and a weekly schedule. See below.
+
 Later phases (planned): TLS/header checks, reverse-proxy bypass tests, default
-credentials and CVE lookups, Pi-hole/DNS and VPN checks, passive traffic capture,
-and a web dashboard with scheduled runs and diffs.
+credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic capture.
 
 ## Guardrails
 
@@ -29,7 +31,10 @@ and a web dashboard with scheduled runs and diffs.
 
 ```bash
 cp config.example.yaml config.yaml   # edit scope, targets, domains
-docker compose build
+echo "SECTEST_PASSWORD=$(openssl rand -hex 16)" > .env
+docker compose up -d --build          # dashboard on http://<this machine>:8787
+
+# or from the command line; results show up in the dashboard too
 docker compose run --rm sectest scan lan
 docker compose run --rm sectest scan all
 docker compose run --rm sectest scope check 192.168.1.20
@@ -37,11 +42,32 @@ docker compose run --rm sectest scope check 192.168.1.20
 
 The container uses `network_mode: host` and `NET_RAW`/`NET_ADMIN` so nmap can
 see the real LAN (ARP discovery, MAC vendors, SYN scans). Reports are written to
-`./reports/scan-<timestamp>.json` and `./reports/latest.json`. In Docker, set
-`report.dir: /reports`.
+`./reports/scan-<timestamp>.json` and `./reports/latest.json`, and the history to
+`./reports/sectest.db`.
+
+On a Mac, Docker Desktop's host networking is off by default and works only at the
+TCP/UDP level, so there is no ARP discovery or MAC vendor lookup. Run real scans from
+a Linux machine on your network.
 
 Useful flags: `--min-severity info` to show everything, `--fail-on high` to exit
 2 when anything high or worse is found (handy for cron or CI).
+
+## Dashboard
+
+```bash
+sectest -c config.yaml serve          # http://localhost:8787
+```
+
+* The page can start scans and lists your weak spots, so it listens on localhost only
+  unless `SECTEST_PASSWORD` is set. Any username works. Basic auth is readable on plain
+  HTTP: put it behind your TLS reverse proxy, and don't expose it to the internet.
+* Scope is read-only in the browser. Edit `config.yaml` and reload the page.
+* A finding is only marked fixed when a scan looked at that exact target again. A host
+  that was switched off, or a port outside the scanned range, stays open.
+* Grades: A nothing high, at most 2 medium. B 3 or more medium. C 1-2 high. D 3 or more
+  high, or 1 critical. F 2 or more critical, or 1 critical facing the internet.
+* Scheduled scans need the app running. Set `alerts.webhook_url` (an ntfy topic URL
+  works) to hear about new high or critical findings.
 
 ## Local development
 
@@ -68,6 +94,12 @@ src/sectest/
   scope.py          allowlist guardrail
   findings.py       Finding / ScanResult / Severity
   report.py         JSON report + console summary
+  store.py          SQLite history, finding states, grade
+  engine.py         background scans, re-test, schedule
+  targets.py        sorts targets by scanner, refuses out-of-scope ones
+  guidance.py       why each finding matters and how to fix it
+  monitor.py        progress and stop for running scanners
+  web/              dashboard API (app.py) and page (static/, no build step)
   scanners/
     nmap.py         nmap command builder, runner, XML parser
     rules.py        port rules -> findings

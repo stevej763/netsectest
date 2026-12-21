@@ -5,3 +5,4 @@ __pycache__/
 reports/
 config.yaml
 .pytest_cache/
+.env

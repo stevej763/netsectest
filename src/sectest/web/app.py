@@ -1,0 +1,324 @@
+"""Dashboard HTTP API and static files.
+
+This page can start scans and lists your weak spots, so:
+  * it listens on localhost unless a password is set
+  * without a password only localhost Host headers are accepted (stops DNS rebinding)
+  * every change needs an X-Sectest header, which other sites can't send (stops CSRF)
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hmac
+import ipaddress
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from .. import __version__
+from ..config import load_config, report_dir
+from ..engine import Busy, Engine
+from ..guidance import for_finding
+from ..store import Store, grade, split_port
+from ..targets import classify_all, defaults
+
+STATIC = Path(__file__).parent / "static"
+MAX_BODY = 64 * 1024
+HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+                               "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class Guard:
+    """ASGI middleware for the three rules above, plus response headers."""
+
+    def __init__(self, app, password: str | None) -> None:
+        self.app, self.password = app, password
+
+    def _refusal(self, req: Request) -> Response | None:
+        if self.password:
+            try:
+                scheme, _, value = req.headers.get("authorization", "").partition(" ")
+                given = base64.b64decode(value, validate=True).split(b":", 1)[1] if scheme.lower() == "basic" else b""
+            except (binascii.Error, ValueError, IndexError):
+                given = b""
+            if not hmac.compare_digest(given, self.password.encode()):
+                return PlainTextResponse("Password needed", 401,
+                                         {"WWW-Authenticate": 'Basic realm="sectest", charset="UTF-8"'})
+        elif not is_loopback(req.url.hostname or ""):
+            return PlainTextResponse("Open the dashboard on localhost, or set a password", 403)
+        if req.method not in ("GET", "HEAD") and req.headers.get("x-sectest") != "1":
+            return PlainTextResponse("Missing X-Sectest header", 403)
+        return None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message["headers"], *((k.lower().encode(), v.encode()) for k, v in HEADERS.items())]
+            await send(message)
+
+        req = Request(scope)
+        refusal = self._refusal(req)
+        if refusal:
+            if refusal.status_code == 401 and "authorization" in req.headers:
+                await asyncio.sleep(1)  # slow down guessing
+            return await refusal(scope, receive, send_with_headers)
+        await self.app(scope, receive, send_with_headers)
+
+
+async def _body(req: Request) -> dict:
+    data = b""
+    async for chunk in req.stream():
+        data += chunk
+        if len(data) > MAX_BODY:
+            raise ValueError("request too large")
+    out = json.loads(data or b"{}")
+    if not isinstance(out, dict):
+        raise ValueError("expected a JSON object")
+    return out
+
+
+def _strings(body: dict, key: str) -> list[str]:
+    v = body.get(key) or []
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError(f"{key} must be a list of strings")
+    return v
+
+
+def _names(cfg: dict) -> dict[str, str]:
+    return {str(k): str(v) for k, v in ((cfg.get("network") or {}).get("names") or {}).items()}
+
+
+def host_name(h: dict, names: dict[str, str]) -> str:
+    return names.get(h["address"]) or (h.get("hostnames") or [""])[0] or h.get("vendor") or h["address"]
+
+
+class Api:
+    def __init__(self, engine: Engine) -> None:
+        self.engine, self.store = engine, engine.store
+
+    # ---------------------------------------------------------------- reads
+    def overview(self) -> dict:
+        cfg, store = self.engine.config(), self.store
+        names, findings = _names(cfg), store.findings("open")
+        runs = store.runs(200)
+        last = runs[0] if runs else None
+        # when did each check last finish properly, and what went wrong in the latest run?
+        coverage = {n: next((r["finished"] for r in runs for c in r["checks"]
+                             if c["name"] == n and c["status"] == "done"), None)
+                    for n in ("lan", "external", "subdomains")}
+        letter, reason = grade(findings)
+        prev = next((r["grade"] for r in runs[1:] if r["grade"]), None)
+        counts = {s: sum(f["severity"] == s for f in findings) for s in ("critical", "high", "medium", "low")}
+        return {
+            "last_run": last, "first_run": len(runs) == 1, "coverage": coverage,
+            "grade": {"letter": letter if any(coverage.values()) else None, "reason": reason, "previous": prev},
+            "counts": counts, "open": len(findings), "top": findings[:5],
+            "surface": self._surface(cfg, names, findings, coverage),
+            "next": self.engine.schedule()["next"],
+        }
+
+    def _surface(self, cfg: dict, names: dict, findings: list[dict], coverage: dict) -> dict:
+        expected = [int(p) for p in (cfg.get("external") or {}).get("expected_open") or []]
+        wan = []
+        by_target = {f["target"]: f for f in self.store.findings(None, include_info=True)
+                     if f["check"] == "external.unexpected_open" and f["present"]}
+        for h in self.store.assets("external"):
+            ports = []
+            for p in h["ports"]:
+                if p["state"] != "open":
+                    continue
+                f = by_target.get(f"{h['address']}:{p['port']}/{p['protocol']}")
+                ok = p["port"] in expected or bool(f and f["state"] == "expected")
+                ports.append({"port": p["port"], "expected": ok, "finding": f["id"] if f else None})
+            wan.append({"address": h["address"], "ports": ports,
+                        "unseen": [p for p in expected if p not in {x["port"] for x in ports}]})
+        order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+        proxy = str((cfg.get("network") or {}).get("reverse_proxy") or "")
+        hosts = []
+        for h in self.store.assets("lan"):
+            mine = [f for f in findings if f["scanner"] == "lan" and split_port(f["target"])[0] == h["address"]]
+            worst = max((f["severity"] for f in mine), key=order.get, default=None)
+            hosts.append({"address": h["address"], "name": host_name(h, names), "worst": worst,
+                          "count": sum(f["severity"] == worst for f in mine), "score": order.get(worst, 0)})
+        proxy_host = next((h for h in hosts if h["address"] == proxy), None)
+        rest = sorted((h for h in hosts if h["address"] != proxy), key=lambda h: (-h["score"], -h["count"]))
+        return {"wan": wan, "external_scanned": bool(coverage["external"]), "lan_scanned": bool(coverage["lan"]),
+                "proxy": {"address": proxy, "name": names.get(proxy, "Reverse proxy"),
+                          "worst": proxy_host and proxy_host["worst"], "count": proxy_host and proxy_host["count"]}
+                if proxy else None,
+                "vpn": next((p for p in expected if p in (51820, 1194)), None),
+                "hosts": rest[:8], "more": max(0, len(rest) - 8)}
+
+    def findings(self) -> dict:
+        rows = self.store.findings(None, include_info=True)
+        names = _names(self.engine.config())
+        for f in rows:
+            f["host"] = split_port(f["target"])[0]
+            f["host_name"] = names.get(f["host"], "")
+            del f["evidence"], f["detail"]
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat(timespec="seconds")
+        return {"findings": [f for f in rows if f["state"] != "fixed" or f["fixed_at"] >= cutoff]}
+
+    def finding(self, fid: str) -> dict:
+        f = self.store.finding(fid)
+        if not f:
+            raise KeyError(fid)
+        f["host"] = split_port(f["target"])[0]
+        f["host_name"] = _names(self.engine.config()).get(f["host"], "")
+        return {**f, **for_finding(f["check"], f["target"])}
+
+    def assets(self) -> dict:
+        names = _names(self.engine.config())
+        findings = self.store.findings("open")
+        out = []
+        for zone in ("external", "lan"):
+            for h in self.store.assets(zone):
+                out.append({"zone": zone, "address": h["address"], "name": host_name(h, names),
+                            "mac": h.get("mac"), "vendor": h.get("vendor"), "last_seen": h["last_seen"],
+                            "ports": [p for p in h["ports"] if p["state"] == "open"],
+                            "open": sum(f["scanner"] == zone and split_port(f["target"])[0] == h["address"]
+                                        for f in findings)})
+        return {"assets": out}
+
+    def config(self) -> dict:
+        cfg = self.engine.config()
+        scope = cfg["scope"]
+        return {"version": __version__, "config_path": str(self.engine.config_path),
+                "scope": {k: [str(x) for x in scope.get(k) or []] for k in ("networks", "public_ips", "domains")},
+                "expected_open": (cfg.get("external") or {}).get("expected_open") or [],
+                "ports": (cfg.get("lan") or {}).get("ports", "top:1000"),
+                "defaults": defaults(cfg, cfg["_scope"]), "schedule": self.engine.schedule(),
+                "alerts": bool((cfg.get("alerts") or {}).get("webhook_url")),
+                "timezone": datetime.now().astimezone().tzname()}
+
+    def report(self) -> str:
+        o = self.overview()
+        out = ["# Security report", "", f"Created {datetime.now():%Y-%m-%d %H:%M}.", "",
+               f"Grade: {o['grade']['letter'] or 'not scanned yet'}. {o['grade']['reason']}.", ""]
+        for f in self.store.findings("open"):
+            g = for_finding(f["check"], f["target"])
+            out += [f"## [{f['severity']}] {f['title']}", "", f"`{f['target']}`, first seen {f['first_seen'][:10]}", ""]
+            out += [g["why"], ""] if g["why"] else []
+            out += [f"{i}. {s}" for i, s in enumerate(g["fix"], 1)] + [""]
+        kept = self.store.findings("expected") + self.store.findings("snoozed")
+        if kept:
+            out += ["## Expected or snoozed", ""]
+            out += [f"- [{f['severity']}] {f['title']} `{f['target']}` ({f['state']}{': ' + f['note'] if f['note'] else ''})"
+                    for f in kept]
+        return "\n".join(out) + "\n"
+
+    # -------------------------------------------------------------- changes
+    def check_scope(self, body: dict) -> dict:
+        cfg = self.engine.config()
+        return {"targets": classify_all(cfg, cfg["_scope"], _strings(body, "targets"))}
+
+    def scan(self, body: dict) -> dict:
+        targets = [t for t in _strings(body, "targets") if t.strip()]
+        if not targets:
+            raise ValueError("add at least one target")
+        return {"id": self.engine.start_scan(_strings(body, "checks"), targets, str(body.get("intensity") or "normal"))}
+
+    def act(self, fid: str, action: str, body: dict) -> dict:
+        if not self.store.finding(fid):
+            raise KeyError(fid)
+        if action == "retest":
+            return {"id": self.engine.start_retest(fid)}
+        if action == "expected":
+            self.store.mark(fid, "expected", str(body.get("note") or "").strip()[:500])
+        elif action == "snooze":
+            self.store.mark(fid, "snoozed", days=30)
+        elif action == "reopen":
+            self.store.mark(fid, None)
+        else:
+            raise KeyError(action)
+        return self.finding(fid)
+
+
+def create_app(engine: Engine, password: str | None = None) -> Guard:
+    api = Api(engine)
+
+    def endpoint(fn, body: bool = False):
+        async def handle(req: Request) -> Response:
+            try:
+                args = list(req.path_params.values()) + ([await _body(req)] if body else [])
+                out = await run_in_threadpool(fn, *args)
+            except KeyError:
+                return JSONResponse({"error": "not found"}, 404)
+            except Busy as e:
+                return JSONResponse({"error": str(e)}, 409)
+            except (ValueError, FileNotFoundError) as e:
+                return JSONResponse({"error": str(e)}, 400)
+            return out if isinstance(out, Response) else JSONResponse(out)
+        return handle
+
+    def report() -> Response:
+        return Response(api.report(), media_type="text/markdown",
+                        headers={"Content-Disposition": f'attachment; filename="sectest-{datetime.now():%Y-%m-%d}.md"'})
+
+    async def index(req: Request) -> Response:
+        return Response((STATIC / "index.html").read_text(), media_type="text/html")
+
+    app = Starlette(routes=[
+        Route("/", index),
+        Route("/api/overview", endpoint(api.overview)),
+        Route("/api/findings", endpoint(api.findings)),
+        Route("/api/findings/{fid}", endpoint(api.finding)),
+        Route("/api/findings/{fid}/{action}", endpoint(api.act, True), methods=["POST"]),
+        Route("/api/assets", endpoint(api.assets)),
+        Route("/api/runs", endpoint(lambda: {"runs": engine.store.runs()})),
+        Route("/api/config", endpoint(api.config)),
+        Route("/api/report", endpoint(report)),
+        Route("/api/status", endpoint(engine.status)),
+        Route("/api/scope/check", endpoint(api.check_scope, True), methods=["POST"]),
+        Route("/api/scan", endpoint(api.scan, True), methods=["POST"]),
+        Route("/api/scan/stop", endpoint(lambda _: {"stopped": engine.stop()}, True), methods=["POST"]),
+        Route("/api/schedule", endpoint(engine.set_schedule, True), methods=["PUT"]),
+        Mount("/static", StaticFiles(directory=STATIC)),
+    ])
+    return Guard(app, password)
+
+
+def serve(config_path: str, host: str, port: int) -> int:
+    import uvicorn
+
+    password = os.environ.get("SECTEST_PASSWORD") or None
+    if not password and not is_loopback(host):
+        print(f"error: refusing to listen on {host} without a password. Set SECTEST_PASSWORD.")
+        return 1
+    store = Store(report_dir(load_config(config_path)) / "sectest.db")
+    engine = Engine(config_path, store)
+    engine.run_scheduler()
+    print(f"dashboard on http://{'localhost' if is_loopback(host) else host}:{port}")
+    try:
+        uvicorn.run(create_app(engine, password), host=host, port=port, log_level="warning", proxy_headers=False,
+                    server_header=False)
+    finally:
+        engine.close()
+        store.close()
+    return 0

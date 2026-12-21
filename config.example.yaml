@@ -38,5 +38,15 @@ subdomains:
   # Your reverse proxy's public IP(s). Subdomains resolving elsewhere get flagged.
   proxy_ips: []
 
+# Optional: makes the dashboard's attack surface map easier to read.
+network:
+  reverse_proxy: null            # LAN address of your reverse proxy, e.g. 192.168.1.10
+  names: {}                      # e.g. {192.168.1.5: Pi-hole, 192.168.1.22: Jellyfin}
+
+# Optional: scheduled scans POST a plain-text message here when something new is
+# high or critical, or a scan fails. Works with an ntfy topic URL.
+alerts:
+  webhook_url: null
+
 report:
-  dir: reports        # inside Docker use /reports
+  dir: reports        # the Docker image always uses /reports

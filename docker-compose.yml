@@ -9,4 +9,9 @@ services:
     volumes:
       - ./config.yaml:/config/config.yaml:ro
       - ./reports:/reports
-    command: ["scan", "all"]
+    environment:
+      # put SECTEST_PASSWORD=... in a .env file next to this one
+      SECTEST_PASSWORD: ${SECTEST_PASSWORD:?set SECTEST_PASSWORD in .env}
+      TZ: ${TZ:-UTC}          # used for the weekly schedule
+    command: ["serve", "--host", "0.0.0.0", "--port", "8787"]
+    restart: unless-stopped

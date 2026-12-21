@@ -1,11 +1,19 @@
 """Thin nmap wrapper: builds a safe command line, runs it, parses the XML."""
 from __future__ import annotations
 
+import functools
 import os
 import shutil
+import re
 import subprocess
+import sys
+import tempfile
+import threading
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+
+from ..monitor import Monitor
 
 # Script categories / flags we refuse: this tool is non-destructive by default.
 _FORBIDDEN = ("--script", "-sC", "-A", "--script-args", "-sU", "-iR", "-iL", "-oN", "-oG", "-oA", "-oX")
@@ -61,7 +69,8 @@ def build_command(targets: list[str], ports=None, service_versions=True,
     for a in extra:
         if a.split("=")[0] in _FORBIDDEN:
             raise ValueError(f"nmap argument {a!r} is not allowed (non-destructive mode)")
-    cmd = ["nmap", "-oX", "-", "--noninteractive"]
+    # -v and --stats-every put progress in the XML; --noninteractive would silence it again
+    cmd = ["nmap", "-oX", "-", "-v", "--stats-every", "2s"]
     if ping_only:
         cmd += ["-sn"]
     else:
@@ -76,13 +85,98 @@ def _is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def run(cmd: list[str], timeout: int = 3600) -> str:
+_BEGIN = re.compile(r'<taskbegin task="([^"]*)"')
+_PROGRESS = re.compile(r'<taskprogress task="([^"]*)"[^>]*percent="([\d.]+)"')
+_ADDR = re.compile(r'<address addr="([^"]+)" addrtype="ipv[46]"')
+_OPEN = re.compile(r'<port protocol="(\w+)" portid="(\d+)"><state state="open"[^>]*/>(?:<service name="([^"]*)")?')
+
+
+_WITH_TTY = ("import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+             "os.execvp(sys.argv[1], sys.argv[1:])")
+
+
+def _share(task: str, done: float) -> float:
+    """Where a task sits in the whole run: the port scan is counted as 60%, service detection as the rest."""
+    if task == "Service scan":
+        return 0.6 + 0.4 * done
+    return 0.6 * done if task.endswith(" Scan") and "Ping" not in task else 0.0
+
+
+def _watch(line: str, monitor: Monitor, host: str) -> str:
+    """Report progress and open ports from one line of nmap's XML stream."""
+    if m := _BEGIN.search(line):
+        monitor.progress(_share(m[1], 0), m[1])
+    if m := _PROGRESS.search(line):
+        monitor.progress(_share(m[1], float(m[2]) / 100), m[1])
+    if m := _ADDR.search(line):
+        host = m[1]
+    for m in _OPEN.finditer(line):
+        monitor.log(f"{host} {m[2]}/{m[1]} open {m[3] or ''}".rstrip())
+    return host
+
+
+def run(cmd: list[str], timeout: int = 3600, monitor: Monitor | None = None) -> str:
     if not shutil.which("nmap"):
         raise RuntimeError("nmap is not installed (it is included in the Docker image)")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(f"nmap failed ({proc.returncode}): {proc.stderr.strip()[:500]}")
-    return proc.stdout
+    monitor = monitor or Monitor()
+    monitor.check()
+    timed_out = threading.Event()
+    with tempfile.TemporaryFile("w+") as err:
+        # nmap only reports progress when it has a terminal, so give it a private one that nobody types into
+        master, slave = os.openpty()
+        try:
+            proc = subprocess.Popen([sys.executable, "-c", _WITH_TTY, *cmd], stdin=slave, stdout=subprocess.PIPE,
+                                    stderr=err, text=True, start_new_session=True)
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+
+        def expire() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, expire)
+        timer.daemon = True
+        timer.start()
+        monitor.attach(proc)
+        lines: list[str] = []
+        host = ""
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                host = _watch(line, monitor, host)
+            proc.wait()
+        finally:
+            timer.cancel()
+            monitor.attach(None)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        monitor.check()  # a stopped scan must not be read as "nothing found"
+        if timed_out.is_set():
+            raise RuntimeError(f"nmap timed out after {timeout}s")
+        if proc.returncode != 0:
+            err.seek(0)
+            raise RuntimeError(f"nmap failed ({proc.returncode}): {err.read().strip()[:500]}")
+    return "".join(lines)
+
+
+def parse_ports_scanned(xml_text: str) -> str:
+    """The TCP ports nmap actually probed, as a "1,3-4,22" style list."""
+    return ",".join(s.get("services", "") for s in ET.fromstring(xml_text).findall("scaninfo")
+                    if s.get("protocol") == "tcp")
+
+
+def port_in_spec(port: int, spec: str) -> bool:
+    for part in filter(None, spec.split(",")):
+        lo, _, hi = part.partition("-")
+        if int(lo) <= port <= int(hi or lo):
+            return True
+    return False
 
 
 def parse_xml(xml_text: str) -> list[Host]:
@@ -116,7 +210,29 @@ def parse_xml(xml_text: str) -> list[Host]:
     return hosts
 
 
+@functools.lru_cache
+def top_ports(n: int) -> str:
+    """nmap's own list of the n most common TCP ports, as "1,3-4,..."."""
+    out = subprocess.run(["nmap", "--top-ports", str(n), "-v", "-oG", "-"], capture_output=True, text=True, timeout=30)
+    m = re.search(r"TCP\(\d+;([\d,-]+)\)", out.stdout)
+    if not m:
+        raise RuntimeError("could not read nmap's port list")
+    return m[1]
+
+
 def scan(targets: list[str], **kw) -> tuple[list[Host], list[str]]:
+    hosts, cmd, _ = scan_with_ports(targets, **kw)
+    return hosts, cmd
+
+
+def scan_with_ports(targets: list[str], always: Iterable[int] = (), **kw) -> tuple[list[Host], list[str], str]:
+    """`always` ports are added to a "top:N" scan, which would otherwise miss them."""
+    if always and str(kw.get("ports")).startswith("top:") and shutil.which("nmap"):
+        listed = top_ports(int(kw["ports"].split(":", 1)[1]))
+        extra = [str(p) for p in sorted(always) if not port_in_spec(p, listed)]
+        kw["ports"] = ",".join([listed, *extra])
     timeout = kw.pop("timeout", 3600)
+    monitor = kw.pop("monitor", None)
     cmd = build_command(targets, **kw)
-    return parse_xml(run(cmd, timeout=timeout)), cmd
+    xml_text = run(cmd, timeout=timeout, monitor=monitor)
+    return parse_xml(xml_text), cmd, parse_ports_scanned(xml_text)

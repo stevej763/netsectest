@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 import httpx
 
 from ..findings import Finding, ScanResult, Severity
-from ..scope import Scope
+from ..monitor import Monitor
+from ..scope import OutOfScopeError, Scope
 from . import nmap
-from .rules import external_findings
+from .rules import ALWAYS_PORTS, external_findings
 
 IP_ECHO = "https://api.ipify.org"
 INTERNETDB = "https://internetdb.shodan.io/{ip}"
@@ -58,7 +59,9 @@ def internetdb_findings(ip: str, info: dict | None, expected_open: set[int]) -> 
     return out
 
 
-def run(cfg: dict, scope: Scope, client: httpx.Client | None = None) -> ScanResult:
+def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
+        monitor: Monitor | None = None) -> ScanResult:
+    monitor = monitor or Monitor()
     ext = cfg.get("external") or {}
     expected = {int(p) for p in ext.get("expected_open") or []}
     res = ScanResult("external", _now(), "")
@@ -69,19 +72,27 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None) -> ScanResu
         ip = detect_public_ip(client)
         res.data["public_ip_detected"] = ip
     scope.require(ip)  # auto-detected IP must still be on the allowlist
+    # the dashboard narrows a run to the IPs the user listed; a changed WAN address must not slip past that
+    only = ext.get("only_ips")
+    if only is not None and ip not in only:
+        raise OutOfScopeError(f"your public IP is now {ip}, which is not one of this scan's targets {sorted(only)}")
     res.data["public_ip"] = ip
 
-    hosts, cmd = nmap.scan([ip], ports=ext.get("ports", "top:1000"), service_versions=True,
-                           extra_args=ext.get("extra_args") or [])
-    res.data["port_scan_command"] = " ".join(cmd)
-    res.data["hosts"] = [h.to_dict() for h in hosts]
-    res.data["note"] = ("Scanned from wherever this container runs. From inside the LAN this "
-                        "relies on NAT hairpinning and may not match a real outside view.")
-    res.findings = external_findings(hosts, expected)
+    if ext.get("port_scan", True):
+        hosts, cmd, scanned = nmap.scan_with_ports(
+            [ip], always=ALWAYS_PORTS, ports=ext.get("ports", "top:1000"), service_versions=True,
+            extra_args=ext.get("extra_args") or [], timeout=int(ext.get("timeout") or 3600), monitor=monitor)
+        res.data["port_scan_command"] = " ".join(cmd)
+        res.data["ports_scanned"] = scanned
+        res.data["hosts"] = [h.to_dict() for h in hosts]
+        res.data["note"] = ("Scanned from wherever this container runs. From inside the LAN this "
+                            "relies on NAT hairpinning and may not match a real outside view.")
+        res.findings = external_findings(hosts, expected)
 
     if ext.get("use_internetdb", True):
         try:
             res.findings += internetdb_findings(ip, internetdb(client, ip), expected)
+            res.data["internetdb_checked"] = True
         except httpx.HTTPError as e:
             res.errors.append(f"internetdb lookup failed: {e}")
     res.finished = _now()

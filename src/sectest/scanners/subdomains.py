@@ -12,6 +12,7 @@ import dns.resolver
 import httpx
 
 from ..findings import Finding, ScanResult, Severity
+from ..monitor import Monitor
 from ..scope import Scope
 
 CRTSH = "https://crt.sh/"
@@ -142,7 +143,8 @@ def classify(name: str, rec: dict, proxy_ips: set[str], from_ct: bool) -> list[F
 
 
 def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
-        resolver: dns.resolver.Resolver | None = None) -> ScanResult:
+        resolver: dns.resolver.Resolver | None = None, monitor: Monitor | None = None) -> ScanResult:
+    monitor = monitor or Monitor()
     sub = cfg.get("subdomains") or {}
     domains = [scope.require(d) for d in sub.get("domains") or scope.domains]
     if not domains:
@@ -156,7 +158,9 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
 
     res = ScanResult("subdomains", _now(), "")
     res.data["domains"] = {}
-    for domain in domains:
+    for i, domain in enumerate(domains):
+        stage = monitor.stage(i / len(domains), (i + 1) / len(domains))
+        stage.progress(0, f"certificate logs for {domain}")
         ct_names: set[str] = set()
         wildcards: set[str] = set()
         if sub.get("use_crtsh", True):
@@ -166,14 +170,21 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
                 res.errors.append(f"crt.sh lookup for {domain} failed: {e}")
         wc_ips = wildcard_ips(resolver, domain)
         names = {n: True for n in ct_names}
+        # names to look at explicitly (used to re-test one finding)
+        names.update({n: True for n in sub.get("names") or [] if n == domain or n.endswith("." + domain)})
         if sub.get("bruteforce", True):
             for w in words:
                 names.setdefault(f"{w}.{domain}", False)
         names.setdefault(domain, domain in ct_names)
 
         records = {}
-        for name, from_ct in sorted(names.items()):
+        checked = [f"*.{domain}"]  # names we got a definite answer for
+        for n, (name, from_ct) in enumerate(sorted(names.items())):
+            stage.check()
+            stage.progress(n / len(names), f"DNS {n}/{len(names)}")
             rec = resolve(resolver, name)
+            if not rec["status"].startswith("error"):
+                checked.append(name)
             # with wildcard DNS, brute-forced names that only hit the wildcard are noise
             if not from_ct and wc_ips and rec["status"] == "ok" and set(rec["a"]) <= wc_ips:
                 continue
@@ -185,6 +196,6 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
             res.findings.append(Finding("subdomains.wildcard_dns", Severity.INFO, f"*.{domain}",
                                         "Wildcard DNS is enabled", "Every name resolves; brute-force "
                                         "results matching the wildcard were dropped.", {"ips": sorted(wc_ips)}))
-        res.data["domains"][domain] = {"ct_wildcard_certs": sorted(wildcards), "records": records}
+        res.data["domains"][domain] = {"ct_wildcard_certs": sorted(wildcards), "records": records, "checked": checked}
     res.finished = _now()
     return res

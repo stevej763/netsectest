@@ -29,6 +29,20 @@ RISKY_PORTS: dict[int, tuple[Severity, str]] = {
     27017: (Severity.HIGH, "MongoDB, unauthenticated by default in older versions"),
 }
 
+_PORT_TITLES = {
+    21: "FTP server open", 23: "Telnet open", 69: "TFTP server open", 111: "RPC portmapper open",
+    135: "Windows RPC open", 139: "NetBIOS file sharing open", 445: "SMB file sharing open",
+    1883: "MQTT broker reachable", 2375: "Docker API open without TLS", 2376: "Docker API (TLS) reachable",
+    3306: "MySQL/MariaDB reachable", 3389: "Remote Desktop open", 5432: "PostgreSQL reachable", 5900: "VNC open",
+    6379: "Redis reachable", 8086: "InfluxDB reachable", 9200: "Elasticsearch reachable",
+    10250: "Kubelet API reachable", 11211: "Memcached reachable", 27017: "MongoDB reachable",
+}
+
+# Common self-hosted apps that nmap's top 1000 leaves out
+_HOMELAB_PORTS = {81, 2283, 3001, 5055, 6767, 7878, 8096, 8123, 8787, 8920, 8989, 9090, 9443, 9696, 32400}
+# Always scanned: a rule for a port is no use if the port is never looked at
+ALWAYS_PORTS = frozenset(RISKY_PORTS) | _HOMELAB_PORTS
+
 PLAINTEXT_WEB = {"http", "http-proxy", "http-alt"}
 
 
@@ -41,7 +55,7 @@ def lan_findings(hosts: list[Host]) -> list[Finding]:
             tgt = f"{h.address}:{p.port}/{p.protocol}"
             if p.port in RISKY_PORTS:
                 sev, why = RISKY_PORTS[p.port]
-                out.append(Finding("lan.risky_port", sev, tgt, f"{p.service or 'port'} {p.port} open", why,
+                out.append(Finding("lan.risky_port", sev, tgt, _PORT_TITLES.get(p.port, f"{p.service or 'port'} {p.port} open"), why,
                                    {"banner": p.banner, "host": h.hostnames}))
             if p.service in PLAINTEXT_WEB and p.tunnel != "ssl" and p.port not in RISKY_PORTS:
                 out.append(Finding("lan.plaintext_http", Severity.LOW, tgt,

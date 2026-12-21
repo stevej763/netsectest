@@ -49,3 +49,12 @@ def test_external_findings():
     assert sev["203.0.113.10:443/tcp"] == Severity.INFO
     assert sev["203.0.113.10:8080/tcp"] == Severity.HIGH
     assert sev["203.0.113.10:6379/tcp"] == Severity.CRITICAL
+
+
+def test_top_ports_scan_always_includes_risky_ports(monkeypatch):
+    ran = []
+    monkeypatch.setattr(nmap.shutil, "which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(nmap, "top_ports", lambda n: "22,80-90")
+    monkeypatch.setattr(nmap, "run", lambda cmd, **kw: ran.append(cmd) or XML)
+    nmap.scan_with_ports(["192.168.1.1"], always={6379, 81}, ports="top:100")
+    assert "22,80-90,6379" in ran[0] and "--top-ports" not in ran[0]

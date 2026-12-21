@@ -2,6 +2,7 @@
 
   sectest scan lan|external|subdomains|all [-c config.yaml]
   sectest scope check <target>
+  sectest serve [--host 127.0.0.1] [--port 8787]
 """
 from __future__ import annotations
 
@@ -9,11 +10,12 @@ import argparse
 import sys
 
 from . import __version__
-from .config import load_config
+from .config import load_config, report_dir
 from .findings import Severity
 from .report import print_summary, write_json
 from .scope import OutOfScopeError
 from .scanners import external, lan, subdomains
+from .store import Store
 
 SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.run}
 
@@ -35,6 +37,10 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("action", choices=["check"])
     sc.add_argument("target")
 
+    sv = sp.add_parser("serve", help="run the web dashboard")
+    sv.add_argument("--host", default="127.0.0.1", help="anything but localhost needs SECTEST_PASSWORD set")
+    sv.add_argument("--port", type=int, default=8787)
+
     args = ap.parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -48,22 +54,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.target}: {'IN scope' if ok else 'OUT of scope'}")
         return 0 if ok else 1
 
+    if args.cmd == "serve":
+        from .web import serve
+        return serve(args.config, args.host, args.port)
+
     names = list(SCANNERS) if args.which == "all" else [args.which]
-    results = []
+    results, checks = [], []
+    out_dir = report_dir(cfg)
+    store = Store(out_dir / "sectest.db")  # shared with the dashboard
+    run_id = store.start_run("cli", names, [])
     for n in names:
         print(f"running {n} scan...", file=sys.stderr)
         try:
             results.append(SCANNERS[n](cfg, scope))
+            checks.append({"name": n, "status": "done", "error": "; ".join(results[-1].errors)})
         except OutOfScopeError as e:
             print(f"refused: {e}", file=sys.stderr)
+            checks.append({"name": n, "status": "failed", "error": str(e)})
+            store.finish_run(run_id, "done" if results else "failed", checks, results)
             return 3
         except Exception as e:  # keep going with the other scanners
             print(f"{n} scan failed: {e}", file=sys.stderr)
-            if args.which != "all":
-                return 1
+            checks.append({"name": n, "status": "failed", "error": str(e)})
+    store.finish_run(run_id, "done" if results else "failed", checks, results)
     if not results:
         return 1
-    path = write_json(results, (cfg.get("report") or {}).get("dir", "reports"))
+    path = write_json(results, out_dir)
     print_summary(results, Severity[args.min_severity.upper()], colour=not args.no_colour and sys.stdout.isatty())
     print(f"\nfull report: {path}")
     if args.fail_on:
