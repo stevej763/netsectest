@@ -143,8 +143,69 @@ class Api:
             "grade": {"letter": letter if any(coverage.values()) else None, "reason": reason, "previous": prev},
             "counts": counts, "open": len(findings), "top": findings[:5],
             "surface": self._surface(cfg, names, findings, coverage),
+            "dns": self._dns(cfg, names, findings, runs),
             "next": self.engine.schedule()["next"],
         }
+
+    def _dns(self, cfg: dict, names: dict, findings: list[dict], runs: list[dict]) -> dict:
+        """Public DNS names from the latest finished subdomain scan of each domain, split into those
+        that point at this network (WAN IP, reverse proxy, LAN) and a count of the rest."""
+        scope = cfg["_scope"]
+        domains = list((cfg.get("subdomains") or {}).get("domains") or scope.domains)
+        latest: dict[str, tuple[str, dict, dict]] = {}  # domain -> (finished, data, source by name)
+        for run in runs:
+            if len(latest) == len(domains):
+                break
+            if not any(c["name"] == "subdomains" and c["status"] == "done" for c in run["checks"]):
+                continue
+            for res in (self.store.run_results(run["id"]) or {}).get("results", []):
+                if res["scanner"] != "subdomains":
+                    continue
+                source = {f["target"]: f["evidence"].get("source") for f in res["findings"] if f["check"] == "subdomains.found"}
+                for domain, data in res["data"].get("domains", {}).items():
+                    if domain in domains:
+                        latest.setdefault(domain, (run["finished"], data, source))
+
+        public = {str(p) for p in cfg["scope"].get("public_ips") or []} | {h["address"] for h in self.store.assets("external")}
+        proxy_ips = {str(p) for p in (cfg.get("subdomains") or {}).get("proxy_ips") or []}
+        lan = {h["address"]: host_name(h, names) for h in self.store.assets("lan")}
+        lan_proxy = str((cfg.get("network") or {}).get("reverse_proxy") or "")
+        order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+        def where(ip: str) -> dict:
+            addr = ipaddress.ip_address(ip)
+            if ip in proxy_ips:
+                label = "reverse proxy"
+            elif ip in public or (addr.is_global and scope.ip_allowed(ip)):
+                label = "your WAN IP"
+            elif not addr.is_global and scope.ip_allowed(ip):
+                host = names.get(ip) or lan.get(ip) or ("Reverse proxy" if ip == lan_proxy else "")
+                label = f"{host} on your LAN" if host and host != ip else "your LAN"
+            elif not addr.is_global:
+                label = "private, outside your scope"
+            else:
+                return {"address": ip, "label": "", "mine": False}
+            return {"address": ip, "label": label, "mine": True}
+
+        out, elsewhere, unresolved = [], 0, 0
+        for domain, (_, data, source) in sorted(latest.items()):
+            for name, rec in sorted(data.get("records", {}).items()):
+                if rec["status"] != "ok":
+                    unresolved += 1
+                    continue
+                points = [where(ip) for ip in rec["a"] + rec.get("aaaa", [])]
+                if not any(p["mine"] for p in points):
+                    elsewhere += 1
+                    continue
+                mine = [f for f in findings if f["scanner"] == "subdomains" and f["target"] == name]
+                worst = max((f["severity"] for f in mine), key=order.get, default=None)
+                out.append({"name": name, "domain": domain, "points": points, "cname": rec.get("cname", []),
+                            "source": source.get(name), "worst": worst,
+                            "count": sum(f["severity"] == worst for f in mine)})
+        return {"configured": bool(domains), "scanned": bool(latest),
+                "checked": min((v[0] for v in latest.values()), default=None),
+                "missing": [d for d in domains if d not in latest],
+                "names": out, "elsewhere": elsewhere, "unresolved": unresolved}
 
     def _surface(self, cfg: dict, names: dict, findings: list[dict], coverage: dict) -> dict:
         expected = [int(p) for p in (cfg.get("external") or {}).get("expected_open") or []]
