@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="/static/app.css">
 <script type="module" src="/static/app.js"></script>
 </head>
-<body>
+<body class="signed-out">
 <nav class="nav" aria-label="Main">
   <div class="brand"><img src="/static/icon.svg" width="28" height="28" alt=""> sectest</div>
   <div class="links">
@@ -20,6 +20,7 @@
     <a href="#/settings">Scope &amp; settings</a>
   </div>
   <div class="scope" id="nav-scope"></div>
+  <div class="who" id="nav-user"></div>
 </nav>
 <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
 <div id="toast" role="status" aria-live="polite"></div>

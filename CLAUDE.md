@@ -31,8 +31,13 @@ Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same versio
   `web/static/app.js` builds DOM nodes with `h()`. No build step.
 - **Log lines are sanitised** (`Engine._say` strips unprintable characters). Never log the
   alert webhook URL, which can hold a secret; that's also why the httpx logger stays off.
-- Dashboard: non-GET requests need the `X-Sectest` header (CSRF). Without a password it accepts
-  localhost Host headers only (DNS rebinding).
+- Dashboard: non-GET requests need the `X-Sectest` header (CSRF), the sign-in included. Without a
+  password it accepts localhost Host headers only (DNS rebinding).
+- Sign-in (`web/auth.py`): one account and in-memory sessions in an HttpOnly, SameSite=Strict cookie.
+  `SECTEST_PASSWORD` only signs in while no password is stored, and that session may only call
+  `/api/auth/password`. Everything except `PUBLIC` in `web/app.py` and `/static/` needs a session:
+  add a new route there only if it must work before sign-in. Tests pass a fake `clock`; keep
+  `FAIL_DELAY` patched to 0 so they never sleep.
 
 ## Container
 

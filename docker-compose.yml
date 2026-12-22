@@ -11,8 +11,9 @@ services:
       - ./config.yaml:/config/config.yaml:ro
       - ./reports:/reports
     environment:
-      # put SECTEST_PASSWORD=... in a .env file next to this one
+      # put SECTEST_PASSWORD=... in a .env file next to this one. It signs in once, to choose your own password.
       SECTEST_PASSWORD: ${SECTEST_PASSWORD:?set SECTEST_PASSWORD in .env}
+      SECTEST_USERNAME: ${SECTEST_USERNAME:-admin}
       TZ: ${TZ:-UTC}          # used for the weekly schedule
     # SECTEST_PORT in .env changes the dashboard port (default 8787)
     command: ["serve", "--host", "0.0.0.0", "--port", "${SECTEST_PORT:-8787}"]
