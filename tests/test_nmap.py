@@ -19,11 +19,35 @@ def test_parse():
     assert h.ports[3].tunnel == "ssl"
 
 
-def test_build_command_blocks_scripts():
+@pytest.mark.parametrize("extra", [
+    ["--script=vuln"], ["--script", "vuln"], ["-A"], ["-sC"],
+    ["-sCV"], ["-sSU"], ["-sU"],                 # combined short flags that sneak in scripts or UDP
+    ["-T4", "8.8.8.8"], ["10.0.0.0/8"],          # a bare word is one more target, outside the scope check
+    ["-oS", "/tmp/x"], ["-oN", "out"], ["-iL", "list"], ["--resume", "x"], ["--datadir", "/tmp"],
+    ["--open"],                                  # would hide hosts and break "is this fixed?"
+    ["--max-rate"], ["--max-rate", "fast"], ["--max-rate", "-sU"], ["-e", "eth0;id"], ["-T9"],
+])
+def test_build_command_refuses_anything_off_the_allowlist(extra):
     with pytest.raises(ValueError):
-        nmap.build_command(["192.168.1.1"], extra_args=["--script=vuln"])
-    with pytest.raises(ValueError):
-        nmap.build_command(["192.168.1.1"], extra_args=["-A"])
+        nmap.build_command(["192.168.1.1"], extra_args=extra)
+
+
+@pytest.mark.parametrize("extra", [
+    ["-T4"], ["-T3", "--max-rate", "100"], ["--max-rate=50.5"], ["--host-timeout", "30m"],
+    ["-e", "eth0"], ["-n", "-PE"], ["-PS22,80,443"], ["--max-retries", "2", "--scan-delay", "100ms"],
+    ["--dns-servers", "192.168.1.5,1.1.1.1"],
+])
+def test_build_command_allows_timing_options(extra):
+    cmd = nmap.build_command(["192.168.1.1"], extra_args=extra)
+    assert cmd[-1 - len(extra):-1] == extra and cmd[-1] == "192.168.1.1"
+
+
+def test_syn_scan_when_nmap_is_privileged_without_root(monkeypatch):
+    monkeypatch.setattr(nmap.os, "geteuid", lambda: 1000)
+    monkeypatch.delenv("NMAP_PRIVILEGED", raising=False)
+    assert "-sT" in nmap.build_command(["x"])
+    monkeypatch.setenv("NMAP_PRIVILEGED", "1")
+    assert "-sS" in nmap.build_command(["x"])
 
 
 def test_build_command_ports():

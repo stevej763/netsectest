@@ -23,8 +23,9 @@ credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic cap
 * **Scope allowlist.** Every target (IP, CIDR, domain, auto-detected public IP)
   is checked against `scope` in `config.yaml` before anything is sent. Out of
   scope means the run is refused (exit code 3).
-* **Non-destructive.** nmap NSE scripts, `-A`, UDP scans and target-list files
-  are blocked in `extra_args`. Scans are TCP connect/SYN plus version detection.
+* **Non-destructive.** `extra_args` only accepts timing and rate options (`-T0`–`-T5`,
+  `--max-rate`, `--host-timeout`, `-e <interface>` and similar), so scripts, UDP scans,
+  output files and extra targets are refused. Scans are TCP connect/SYN plus version detection.
 * Only scan networks and hosts you own.
 
 ## Quick start (Docker)
@@ -40,8 +41,9 @@ docker compose run --rm sectest scan all
 docker compose run --rm sectest scope check 192.168.1.20
 ```
 
-The container uses `network_mode: host` and `NET_RAW`/`NET_ADMIN` so nmap can
-see the real LAN (ARP discovery, MAC vendors, SYN scans). Reports are written to
+The container uses `network_mode: host` and `NET_RAW` so nmap can see the real LAN
+(ARP discovery, MAC vendors, SYN scans). It runs as an unprivileged `sectest` user
+(uid 1000): only the nmap binary can send raw packets. Reports are written to
 `./reports/scan-<timestamp>.json` and `./reports/latest.json`, and the history to
 `./reports/sectest.db`.
 
@@ -89,9 +91,22 @@ sectest -c config.yaml scan lan     # needs nmap installed locally
 
 Scanning your own public IP from inside the LAN goes through your router's NAT
 hairpin (or gets answered by the router itself), so the result can differ from
-what a real outsider sees. For a true outside view, run the same container on a
-cheap VPS or a laptop on a phone hotspot. The Shodan InternetDB lookup is an
-independent outside view that needs no API key.
+what a real outsider sees. The Shodan InternetDB lookup is an independent outside
+view that needs no API key.
+
+For a true outside view, run a one-off scan from a cheap VPS or a laptop on a phone
+hotspot. **Don't run the dashboard there:** on a VPS it would face the internet, protected
+only by a password sent over plain HTTP. Run the scanner on its own instead:
+
+```bash
+docker build -t homelab-sectest .
+docker run --rm --cap-add NET_RAW \
+  -v ./config.yaml:/config/config.yaml:ro -v ./reports:/reports \
+  homelab-sectest scan external
+```
+
+In that config, set `external.public_ip` to your home address. `auto` would find the
+VPS's own address, which the scope check would then refuse.
 
 ## Layout
 

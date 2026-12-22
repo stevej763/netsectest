@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import socket
 from datetime import datetime, timezone
 
 from ..findings import ScanResult
@@ -28,10 +29,23 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _in_scope(scope: Scope, target: str) -> list[str]:
+    """An IP or CIDR is checked as given. A hostname is resolved here and every address it has must be in
+    scope; nmap then gets the addresses, so it can't resolve the name again to somewhere else."""
+    try:
+        ipaddress.ip_network(target, strict=False)
+    except ValueError:
+        try:
+            return scope.require_host_resolves_in_scope(target)
+        except socket.gaierror as e:
+            raise ValueError(f"lan target {target!r} does not resolve: {e}") from None
+    return [scope.require(target)]
+
+
 def run(cfg: dict, scope: Scope, monitor: Monitor | None = None) -> ScanResult:
     monitor = monitor or Monitor()
     lan = cfg.get("lan") or {}
-    targets = [scope.require(str(t)) for t in lan.get("targets") or []]
+    targets = list(dict.fromkeys(a for t in lan.get("targets") or [] for a in _in_scope(scope, str(t))))
     if not targets:
         raise ValueError("lan.targets is empty")
     res = ScanResult("lan", _now(), "")

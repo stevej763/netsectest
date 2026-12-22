@@ -4,8 +4,9 @@ services:
     image: homelab-sectest:latest
     # host networking so nmap sees the real LAN (ARP discovery, MAC vendors)
     network_mode: host
-    # SYN scans and raw-packet host discovery need these
-    cap_add: [NET_RAW, NET_ADMIN]
+    # SYN scans and ARP discovery need raw sockets. Only nmap gets to use them: everything runs as an
+    # unprivileged user, and the dashboard itself holds no capabilities.
+    cap_add: [NET_RAW]
     volumes:
       - ./config.yaml:/config/config.yaml:ro
       - ./reports:/reports

@@ -15,8 +15,43 @@ from dataclasses import asdict, dataclass, field
 
 from ..monitor import Monitor
 
-# Script categories / flags we refuse: this tool is non-destructive by default.
-_FORBIDDEN = ("--script", "-sC", "-A", "--script-args", "-sU", "-iR", "-iL", "-oN", "-oG", "-oA", "-oX")
+# extra_args is an allowlist: timing, rate, retries, interface, DNS and ping style. Anything else is refused,
+# because nmap accepts scripts, UDP and output files in many spellings (-sCV, -sSU, --script=...), and any bare
+# word would be read as one more target, outside the scope check.
+_NUMBER = r"\d+(\.\d+)?"
+_TIME = r"\d+(\.\d+)?(ms|s|m|h)?"
+_FLAGS = re.compile(r"-T[0-5]|-n|-6|-Pn|-P[EPM]|-P[SA][\d,-]*|--system-dns|--defeat-rst-ratelimit")
+_VALUED = {
+    "--max-rate": _NUMBER, "--min-rate": _NUMBER, "--max-retries": r"\d+",
+    "--min-parallelism": r"\d+", "--max-parallelism": r"\d+",
+    "--host-timeout": _TIME, "--scan-delay": _TIME, "--max-scan-delay": _TIME,
+    "--min-rtt-timeout": _TIME, "--max-rtt-timeout": _TIME, "--initial-rtt-timeout": _TIME,
+    "-e": r"[\w.:-]+", "--dns-servers": r"[\w.:,-]+",
+}
+
+
+def check_extra_args(extra: list[str]) -> list[str]:
+    """Raise ValueError unless every argument is on the allowlist. Returns them unchanged."""
+    args = [str(a) for a in extra]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        name, eq, value = a.partition("=")
+        if not eq and _FLAGS.fullmatch(a):
+            i += 1
+            continue
+        if name in _VALUED:
+            if not eq:
+                if i + 1 >= len(args):
+                    raise ValueError(f"nmap argument {a!r} needs a value")
+                value, i = args[i + 1], i + 1
+            if not re.fullmatch(_VALUED[name], value):
+                raise ValueError(f"nmap argument {name} {value!r}: value not allowed")
+            i += 1
+            continue
+        raise ValueError(f"nmap argument {a!r} is not allowed. extra_args takes timing and rate options only "
+                         f"(-T0..-T5, --max-rate, --host-timeout, -e and similar); targets go in the targets list")
+    return args
 
 
 @dataclass
@@ -65,16 +100,13 @@ def port_args(spec: str | list | int | None) -> list[str]:
 
 def build_command(targets: list[str], ports=None, service_versions=True,
                   ping_only=False, extra_args: list[str] | None = None) -> list[str]:
-    extra = list(extra_args or [])
-    for a in extra:
-        if a.split("=")[0] in _FORBIDDEN:
-            raise ValueError(f"nmap argument {a!r} is not allowed (non-destructive mode)")
+    extra = check_extra_args(extra_args or [])
     # -v and --stats-every put progress in the XML; --noninteractive would silence it again
     cmd = ["nmap", "-oX", "-", "-v", "--stats-every", "2s"]
     if ping_only:
         cmd += ["-sn"]
     else:
-        cmd += ["-sS" if _is_root() else "-sT", "-Pn"]
+        cmd += ["-sS" if _privileged() else "-sT", "-Pn"]
         cmd += ["--min-hostgroup", str(HOST_GROUP), "--max-hostgroup", str(HOST_GROUP)]
         cmd += port_args(ports)
         if service_versions:
@@ -82,8 +114,10 @@ def build_command(targets: list[str], ports=None, service_versions=True,
     return cmd + extra + list(targets)
 
 
-def _is_root() -> bool:
-    return hasattr(os, "geteuid") and os.geteuid() == 0
+def _privileged() -> bool:
+    """Can nmap send raw packets? True as root, or when NMAP_PRIVILEGED is set: nmap reads that variable
+    itself, and the Docker image sets it because nmap there has the raw-socket capability without root."""
+    return bool(os.environ.get("NMAP_PRIVILEGED")) or (hasattr(os, "geteuid") and os.geteuid() == 0)
 
 
 HOST_GROUP = 16  # hosts port-scanned at once

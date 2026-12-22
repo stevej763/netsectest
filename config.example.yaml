@@ -16,7 +16,8 @@ lan:
   # "top" = nmap --top-ports N, or give an explicit list like "22,80,443,8080"
   ports: top:1000
   service_versions: true
-  # extra nmap args, e.g. ["-T4"]. Keep it non-destructive.
+  # extra nmap args: timing and rate only, e.g. ["-T4"], ["--max-rate", "200"], ["-e", "eth0"].
+  # Anything else (scripts, UDP, output files, extra targets) is refused.
   extra_args: ["-T4"]
 
 external:
