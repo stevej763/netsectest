@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS assets(
   zone TEXT NOT NULL, address TEXT NOT NULL, data TEXT NOT NULL, last_seen TEXT NOT NULL, PRIMARY KEY(zone, address));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-_NAMES = {"lan": "LAN scan", "external": "external scan", "subdomains": "subdomain scan"}
+_NAMES = {"lan": "LAN scan", "external": "external scan", "subdomains": "subdomain scan", "traffic": "traffic capture"}
 
 
 def now() -> str:
@@ -58,6 +58,9 @@ def covered(check: str, target: str, res: ScanResult) -> bool:
     d = res.data
     if res.scanner == "subdomains":
         return any(target in dom.get("checked", []) for dom in d.get("domains", {}).values())
+    if res.scanner == "traffic":  # the capture lists what it saw again without the problem
+        checked = d.get("checked", [])
+        return f"{check}|{target}" in checked or f"{check}|*" in checked
     if check.startswith("external.internetdb"):
         return bool(d.get("internetdb_checked")) and d.get("public_ip") == target
     host, port = split_port(target)

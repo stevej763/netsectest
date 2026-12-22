@@ -172,3 +172,41 @@ def test_log_tells_the_story_and_is_safe_to_print(make):
     text = "\n".join(said)
     assert "evil?[2Jhost" in text and "\x1b" not in text
     assert "new finding [high] redis 6379 open" in text and "1 new, 0 fixed" in text
+
+
+LOGIN = Finding("traffic.plaintext_login", Severity.HIGH, "8.8.8.8:21/tcp", "FTP password sent unencrypted")
+
+
+def traffic_result(findings, checked=()):
+    return ScanResult("traffic", "", "", {"devices": [], "bytes": 0, "checked": list(checked)}, findings)
+
+
+def test_traffic_needs_no_targets_and_retests_by_listening(make):
+    results = [traffic_result([LOGIN]), traffic_result([], ["traffic.plaintext_login|8.8.8.8:21/tcp"])]
+    seen = []
+
+    def capture(cfg, scope, monitor):
+        seen.append(cfg)
+        return results.pop(0)
+
+    e = make(traffic=capture)
+    e.start_scan(["traffic"], [])
+    e.wait(5)
+    run = e.store.runs()[0]
+    assert [c["name"] for c in run["checks"]] == ["traffic"] and run["targets"] == ["listen on the default interface"]
+    fid = finding_id(LOGIN.check, LOGIN.target)
+    assert e.store.finding(fid)["state"] == "open"
+    e.start_retest(fid)  # the server is out of scope, which a capture doesn't care about
+    e.wait(5)
+    assert e.status()["last_retest"]["outcome"] == "fixed" and len(seen) == 2
+
+
+def test_traffic_retest_that_saw_nothing_says_so(make):
+    results = [traffic_result([LOGIN]), traffic_result([])]
+    e = make(traffic=lambda cfg, scope, monitor: results.pop(0))
+    e.start_scan(["traffic"], [])
+    e.wait(5)
+    e.store._exec("UPDATE findings SET last_seen='2026-01-01T00:00:00+00:00'")  # timestamps are to the second
+    e.start_retest(finding_id(LOGIN.check, LOGIN.target))
+    e.wait(5)
+    assert "didn't see this traffic again" in e.status()["last_retest"]["text"]

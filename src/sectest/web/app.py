@@ -27,7 +27,7 @@ from starlette.staticfiles import StaticFiles
 
 from .. import __version__
 from ..config import load_config, report_dir
-from ..engine import Busy, Engine
+from ..engine import Busy, Engine, listen_label
 from ..guidance import for_finding
 from ..store import Store, grade, split_port
 from ..targets import classify_all, defaults
@@ -134,7 +134,7 @@ class Api:
         # when did each check last finish properly, and what went wrong in the latest run?
         coverage = {n: next((r["finished"] for r in runs for c in r["checks"]
                              if c["name"] == n and c["status"] == "done"), None)
-                    for n in ("lan", "external", "subdomains")}
+                    for n in ("lan", "external", "subdomains", "traffic")}
         letter, reason = grade(findings)
         prev = next((r["grade"] for r in runs[1:] if r["grade"]), None)
         counts = {s: sum(f["severity"] == s for f in findings) for s in ("critical", "high", "medium", "low")}
@@ -257,6 +257,48 @@ class Api:
         f["host_name"] = _names(self.engine.config()).get(f["host"], "")
         return {**f, **for_finding(f["check"], f["target"])}
 
+    def traffic(self) -> dict:
+        """The latest capture, with names for devices and new destinations flagged, plus earlier captures."""
+        cfg, store = self.engine.config(), self.store
+        names = _names(cfg)
+        lan = {h["address"]: host_name(h, names) for h in store.assets("lan")}
+        captures: list[tuple[dict, dict]] = []
+        for run in store.runs(200):
+            if not any(c["name"] == "traffic" and c["status"] == "done" for c in run["checks"]):
+                continue
+            res = next((r for r in (store.run_results(run["id"]) or {}).get("results", []) if r["scanner"] == "traffic"), None)
+            if res:
+                captures.append((run, res))
+            if len(captures) == 10:
+                break
+        t = cfg.get("traffic") or {}
+        out = {"interface": listen_label(cfg).removeprefix("listen on "), "duration": t.get("duration", 300),
+               "dns_servers": [str(x) for x in t.get("dns_servers") or []], "latest": None,
+               "history": [{"run": run["id"], "finished": run["finished"], "seconds": r["data"].get("seconds"),
+                            "bytes": r["data"].get("bytes", 0), "devices": len(r["data"].get("devices", [])),
+                            "interface": r["data"].get("interface")} for run, r in captures]}
+        if not captures:
+            return out
+        run, res = captures[0]
+        data = {k: v for k, v in res["data"].items() if k != "checked"}
+        earlier = {k for _, r in captures[1:] for d in r["data"].get("destinations", []) for k in (d["address"], d["name"]) if k}
+        for d in data.get("destinations", []):
+            d["new"] = bool(earlier) and d["address"] not in earlier and (not d["name"] or d["name"] not in earlier)
+            d["device_names"] = [names.get(ip) or lan.get(ip) or ip for ip in d["devices"]]
+        open_ = [f for f in store.findings("open") if f["scanner"] == "traffic"]
+        for dev in data.get("devices", []):
+            ip = dev["address"]
+            dev["name"] = names.get(ip) or lan.get(ip) or ""
+            dev["findings"] = sum(split_port(f["target"])[0] == ip or ip in f["evidence"].get("clients", []) for f in open_)
+            for peer in dev["top"]:
+                peer["label"] = names.get(peer["address"]) or lan.get(peer["address"]) or peer["name"]
+        for s in data.get("spikes", []):
+            s["device_name"] = names.get(s["device"]) or lan.get(s["device"]) or ""
+        out["latest"] = {**data, "run": run["id"], "finished": run["finished"], "errors": res.get("errors", []),
+                         "first": len(captures) == 1,
+                         "findings": [{k: f[k] for k in ("id", "severity", "title", "target")} for f in open_]}
+        return out
+
     def assets(self) -> dict:
         names = _names(self.engine.config())
         findings = self.store.findings("open")
@@ -279,6 +321,8 @@ class Api:
                 "ports": (cfg.get("lan") or {}).get("ports", "top:1000"),
                 "defaults": defaults(cfg, cfg["_scope"]), "schedule": self.engine.schedule(),
                 "alerts": bool((cfg.get("alerts") or {}).get("webhook_url")),
+                "traffic": {"interface": listen_label(cfg).removeprefix("listen on "),
+                            "duration": (cfg.get("traffic") or {}).get("duration", 300)},
                 "timezone": datetime.now().astimezone().tzname()}
 
     def report(self) -> str:
@@ -303,10 +347,10 @@ class Api:
         return {"targets": classify_all(cfg, cfg["_scope"], _strings(body, "targets"))}
 
     def scan(self, body: dict) -> dict:
-        targets = [t for t in _strings(body, "targets") if t.strip()]
-        if not targets:
+        targets, checks = [t for t in _strings(body, "targets") if t.strip()], _strings(body, "checks")
+        if not targets and checks != ["traffic"]:  # a capture listens on an interface; everything else needs targets
             raise ValueError("add at least one target")
-        return {"id": self.engine.start_scan(_strings(body, "checks"), targets, str(body.get("intensity") or "normal"))}
+        return {"id": self.engine.start_scan(checks, targets, str(body.get("intensity") or "normal"))}
 
     def act(self, fid: str, action: str, body: dict) -> dict:
         if not self.store.finding(fid):
@@ -417,6 +461,7 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
         Route("/api/findings/{fid}", endpoint(api.finding)),
         Route("/api/findings/{fid}/{action}", endpoint(api.act, True), methods=["POST"]),
         Route("/api/assets", endpoint(api.assets)),
+        Route("/api/traffic", endpoint(api.traffic)),
         Route("/api/runs", endpoint(lambda: {"runs": engine.store.runs()})),
         Route("/api/config", endpoint(api.config)),
         Route("/api/report", endpoint(report)),

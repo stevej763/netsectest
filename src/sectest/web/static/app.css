@@ -48,8 +48,14 @@ main{flex:1;min-width:0;max-width:1244px;padding:28px 32px 40px;display:flex;fle
 .g-D{background:#2E1E0F;border-color:#7A4B1C;color:#FFB870}
 .g-F{background:#3A1414;border-color:#7A2E2E;color:#FF8A8A}
 .bar{display:flex;height:8px;border-radius:4px;overflow:hidden;gap:2px;margin:6px 0 8px;background:var(--line)}
+.bar .enc{background:var(--ok)}.bar .plain{background:var(--high)}.bar .unk{background:var(--line2)}
 .bar .critical{background:var(--critical)}.bar .high{background:var(--high)}.bar .medium{background:var(--medium)}.bar .low{background:var(--low)}
 
+.chart{display:flex;align-items:flex-end;gap:2px;height:160px;border-bottom:1px solid var(--line2);padding-top:4px}
+.chart>div{flex:1 1 0;min-width:1px;background:var(--low);border-radius:4px 4px 0 0}
+.chart>div.spike{background:var(--high)}
+.chart>div:hover{filter:brightness(1.25)}
+.chart-y{margin-bottom:4px}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:var(--text);font-weight:500;text-decoration:none;cursor:pointer}
 .btn:hover{background:var(--raised);color:var(--text)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}

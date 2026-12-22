@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "homelab-sectest"
 version = "0.1.0"
-description = "Security tester for a self-hosted home network: recon, exposure and (later) endpoint and traffic checks."
+description = "Security tester for a self-hosted home network: recon, exposure and passive traffic checks."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

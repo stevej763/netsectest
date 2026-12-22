@@ -11,12 +11,13 @@ have put on an allowlist.
 | `lan` | nmap host discovery, then port and service-version scan of live hosts | risky services (Docker API, Redis, Telnet, VNC, SMB, databases…), plaintext HTTP, unidentified ports |
 | `external` | nmap scan of your public IP, plus a Shodan InternetDB lookup | any port open to the internet that isn't in `expected_open`, CVEs Shodan associates with your IP |
 | `subdomains` | names from Certificate Transparency (crt.sh) plus a DNS brute force | dangling CNAMEs (takeover risk), private IPs in public DNS, names that skip your reverse proxy, stale names in cert logs |
+| `traffic` | listens on one interface for a set time (tcpdump), sends nothing | plaintext logins, DNS that skips your resolver, LLMNR/NetBIOS, SMB/Telnet/IRC to the internet, ARP spoofing, rogue DHCP servers |
 
 **Web dashboard:** posture grade, findings with fixes and history, what changed since
 the last scan, one-click re-tests, and a weekly schedule. See below.
 
 Later phases (planned): TLS/header checks, reverse-proxy bypass tests, default
-credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic capture.
+credentials and CVE lookups, Pi-hole/DNS and VPN checks.
 
 ## Guardrails
 
@@ -41,7 +42,8 @@ docker compose up -d --build          # dashboard on http://<this machine>:8787
 
 # or from the command line; results show up in the dashboard too
 docker compose run --rm sectest scan lan
-docker compose run --rm sectest scan all
+docker compose run --rm sectest scan all        # lan, external and subdomains
+docker compose run --rm sectest scan traffic    # listens for traffic.duration seconds (default 5 minutes)
 docker compose run --rm sectest scope check 192.168.1.20
 ```
 
@@ -99,6 +101,32 @@ sectest -c config.yaml serve          # http://localhost:8787
 * Scheduled scans need the app running. Set `alerts.webhook_url` (an ntfy topic URL
   works) to hear about new high or critical findings.
 
+## About the traffic capture
+
+`scan traffic` runs tcpdump for `traffic.duration` seconds and reads its output in memory. The
+dashboard's **Traffic** page shows the latest capture: volume over time with spikes and the device
+behind each one, how much was encrypted, which devices talked most and to whom, which DNS servers each
+one used, and internet destinations not seen in earlier captures. It is not ticked by default on the
+scan page, and `scan all` leaves it out, because it takes minutes.
+
+* **Scope.** Listening sends nothing, but it reads the whole segment, so every IPv4 network on the
+  interface must be inside `scope.networks` or the capture is refused. Only in-scope devices are reported.
+* **What it keeps.** Packets are decoded in memory and dropped. Findings never hold a password, username
+  or URL: a plaintext login is recorded as its method, server, port and client. The summary does keep
+  which hostnames (from DNS answers, TLS server names and HTTP Host headers) each device contacted, and
+  it stays in `reports/sectest.db` with the run history.
+* **What it can see.** On a switched network one machine only sees its own traffic plus broadcasts and
+  multicast (enough for LLMNR, NetBIOS, DHCP and ARP checks). To see every device, have a managed switch
+  mirror the router's port to the machine running sectest. The page says when a capture only saw its own
+  traffic. On Docker Desktop it only sees the container's own traffic.
+* **When findings close.** A passive check can't prove a problem is gone just because it didn't happen
+  during five minutes, so each one closes only on positive evidence: a plaintext login when that port is
+  seen speaking TLS; DNS bypass and LLMNR when the device made at least 5 lookups, all of them fine;
+  risky outbound after 20 internet connections with none risky; ARP conflicts when one MAC answers; rogue
+  DHCP when DHCP was answered and that server stayed quiet. Otherwise mark it expected or snooze it.
+* In the container only tcpdump has the raw-socket capability, as with nmap. Running it locally needs
+  tcpdump and permission to capture (root, or on macOS access to `/dev/bpf*`).
+
 ## Local development
 
 ```bash
@@ -153,4 +181,7 @@ src/sectest/
     lan.py          LAN scanner
     external.py     public-IP scanner + InternetDB
     subdomains.py   crt.sh + DNS brute force + classification
+    traffic.py      tcpdump capture, analysis and traffic findings
+    packets.py      pcap stream and packet decoding
+  netif.py          interface addresses and default route (for the capture's scope check)
 ```

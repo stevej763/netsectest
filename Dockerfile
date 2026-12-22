@@ -1,10 +1,12 @@
 FROM python:3.15-slim
 
-# nmap gets raw-socket access as a file capability, so nothing else in the container needs root.
+# nmap and tcpdump get raw-socket access as a file capability, so nothing else in the container needs root.
 # NMAP_PRIVILEGED tells nmap (and sectest) to use it: SYN scans, ARP discovery, MAC vendors.
+# tcpdump only listens (the traffic check); it never sends.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nmap ca-certificates libcap2-bin \
+ && apt-get install -y --no-install-recommends nmap tcpdump ca-certificates libcap2-bin \
  && setcap cap_net_raw+eip "$(readlink -f "$(command -v nmap)")" \
+ && setcap cap_net_raw+eip "$(readlink -f "$(command -v tcpdump)")" \
  && apt-get purge -y libcap2-bin && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 1000 --create-home sectest

@@ -14,15 +14,16 @@ import httpx
 from .config import load_config
 from .findings import ScanResult, Severity
 from .monitor import Monitor, ScanStopped
-from .scanners import external, lan, subdomains
+from .scanners import external, lan, subdomains, traffic
 from .store import Store, split_port
 from .targets import classify_all, defaults
 
 log = logging.getLogger("sectest")
 
-SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.run}
+SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.run, "traffic": traffic.run}
+TARGETLESS = {"traffic"}  # listens on an interface instead of taking targets
 INTENSITIES = ("gentle", "normal", "thorough")
-SCHEDULE_DEFAULT = {"enabled": False, "weekday": 6, "time": "03:00", "checks": list(SCANNERS),
+SCHEDULE_DEFAULT = {"enabled": False, "weekday": 6, "time": "03:00", "checks": ["lan", "external", "subdomains"],
                     "targets": [], "intensity": "normal"}
 HEARTBEAT = 15  # seconds between progress lines in the log
 _LATE = timedelta(hours=6)  # a weekly run missed by more than this (machine off) waits for the next week
@@ -52,6 +53,11 @@ def scan_config(cfg: dict, targets: list[dict], intensity: str) -> dict:
         elif intensity == "thorough":
             out[name].update(ports="all", timeout=8 * 3600)
     return out
+
+
+def listen_label(cfg: dict) -> str:
+    name = str((cfg.get("traffic") or {}).get("interface") or "auto")
+    return f"listen on {'the default interface' if name == 'auto' else name}"
 
 
 def next_run(schedule: dict, after: datetime) -> datetime:
@@ -119,13 +125,13 @@ class Engine:
             raise ValueError("pick at least one check")
         classified = classify_all(cfg, cfg["_scope"], targets or defaults(cfg, cfg["_scope"]))
         allowed = [t for t in classified if t["ok"]]
-        kinds = {t["kind"] for t in allowed}
+        kinds = {t["kind"] for t in allowed} | TARGETLESS
         checks = [c for c in checks if c in kinds]
         if not checks:
             raise ValueError("none of the in-scope targets fit the checks you picked")
         scan_cfg = scan_config(cfg, allowed, intensity)
-        return self._launch(kind, checks, [t["target"] for t in allowed if t["kind"] in checks], intensity,
-                            scan_cfg, cfg["_scope"])
+        shown = [t["target"] for t in allowed if t["kind"] in checks] + [listen_label(cfg)] * ("traffic" in checks)
+        return self._launch(kind, checks, shown, intensity, scan_cfg, cfg["_scope"])
 
     def start_retest(self, fid: str) -> int:
         f = self.store.finding(fid)
@@ -133,6 +139,8 @@ class Engine:
             raise KeyError(fid)
         cfg = self.config()
         scope, name = cfg["_scope"], f["scanner"]
+        if name == "traffic":  # listen again; the capture itself says what it could re-check
+            return self._launch("retest", [name], [f["target"]], "", scan_config(cfg, [], "normal"), scope, only=fid)
         host, port = split_port(f["target"])
         if name == "subdomains":
             host = host.removeprefix("*.")
@@ -250,6 +258,8 @@ class Engine:
             outcome, text = "fixed", "Re-test passed: no longer present"
         elif f["last_seen"] >= started["started"]:
             outcome, text = "present", "Re-tested: still present"
+        elif f["scanner"] == "traffic":
+            outcome, text = "unknown", "Re-test couldn't confirm either way: the capture didn't see this traffic again"
         else:
             outcome, text = "unknown", "Re-test couldn't confirm either way: the target didn't answer"
         if outcome != "fixed":  # the fix itself is already in the history
@@ -326,6 +336,9 @@ def _done_note(res: ScanResult) -> str:
     if res.scanner == "lan":
         n = res.data.get("live_hosts", 0)
         return f"Done · {n} host{'' if n == 1 else 's'}"
+    if res.scanner == "traffic":
+        n, mb = len(res.data.get("devices", [])), res.data.get("bytes", 0) / 1e6
+        return f"Done · {n} device{'' if n == 1 else 's'}, {mb:.1f} MB"
     if res.scanner == "subdomains":
         n = sum(1 for d in res.data.get("domains", {}).values() for r in d["records"].values() if r["status"] == "ok")
         return f"Done · {n} name{'' if n == 1 else 's'}"

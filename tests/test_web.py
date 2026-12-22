@@ -215,3 +215,32 @@ def test_overview_lists_names_pointing_at_the_network(tmp_path):
     assert by["home.example.com"]["points"] == [{"address": "203.0.113.10", "label": "your WAN IP", "mine": True}]
     assert by["dns.example.com"]["points"][0]["label"] == "Pi-hole on your LAN"
     assert (by["dns.example.com"]["worst"], by["dns.example.com"]["source"]) == ("low", "ct")
+
+
+def test_traffic_page(tmp_path):
+    (tmp_path / "c.yaml").write_text(CONFIG + "traffic: {interface: eth0, duration: 60, dns_servers: [192.168.1.5]}\n")
+    caps = iter(["a.example.net", "b.example.net"])
+    login = Finding("traffic.plaintext_login", Severity.HIGH, "192.168.1.31:21/tcp", "FTP password sent unencrypted",
+                    evidence={"clients": ["192.168.1.40"]})
+
+    def capture(cfg, scope, monitor):
+        name = next(caps)
+        dest = {"address": "93.184.216.34" if name.startswith("a") else "93.184.216.35", "name": name, "bytes": 10,
+                "devices": ["192.168.1.40"], "ports": ["443/tcp"]}
+        dev = {"address": "192.168.1.40", "top": [{"address": "192.168.1.31", "name": ""}]}
+        return ScanResult("traffic", "", "", {"interface": "eth0", "devices": [dev], "destinations": [dest], "spikes": [],
+                                              "bytes": 10, "seconds": 60, "checked": []}, [login])
+
+    e = Engine(tmp_path / "c.yaml", Store(":memory:"), {"traffic": capture})
+    c = TestClient(create_app(e), base_url="http://localhost:8787")
+    assert c.get("/api/traffic").json()["latest"] is None
+    assert c.post("/api/scan", json={"checks": ["lan"], "targets": []}, headers=WRITE).status_code == 400
+    for _ in range(2):
+        assert c.post("/api/scan", json={"checks": ["traffic"], "targets": []}, headers=WRITE).status_code == 200
+        e.wait(5)
+    t = c.get("/api/traffic").json()
+    latest = t["latest"]
+    assert [d["new"] for d in latest["destinations"]] == [True] and latest["destinations"][0]["name"] == "b.example.net"
+    assert latest["devices"][0]["findings"] == 1 and "checked" not in latest
+    assert t["interface"] == "eth0" and t["dns_servers"] == ["192.168.1.5"] and len(t["history"]) == 2
+    assert c.get("/api/config").json()["traffic"] == {"interface": "eth0", "duration": 60}
