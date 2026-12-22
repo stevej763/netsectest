@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from ..monitor import Monitor
 from ..scope import Scope
 
 CRTSH = "https://crt.sh/"
+CRTSH_RETRY_DELAYS = (3, 10)  # crt.sh is often overloaded; tests patch this to zeros
 
 DEFAULT_WORDLIST = """
 www mail vpn wg wireguard openvpn proxy npm traefik caddy nginx pihole pi-hole dns adguard
@@ -54,9 +56,21 @@ def parse_crtsh(entries: list[dict], domain: str) -> tuple[set[str], set[str]]:
 
 
 def crtsh(client: httpx.Client, domain: str) -> list[dict]:
-    r = client.get(CRTSH, params={"q": f"%.{domain}", "output": "json"}, timeout=60)
-    r.raise_for_status()
-    return r.json()
+    """Raises on failure. crt.sh answers 404 both when it has no certificates for a domain and
+    when it is overloaded, so a 404 can't be read as "no names": it is retried like a 5xx."""
+    for delay in (*CRTSH_RETRY_DELAYS, None):
+        try:
+            r = client.get(CRTSH, params={"q": f"%.{domain}", "output": "json"}, timeout=60)
+            r.raise_for_status()
+            return r.json()
+        except httpx.HTTPStatusError as e:
+            if delay is None or not (e.response.status_code == 404 or e.response.status_code >= 500):
+                raise
+        except httpx.TransportError:
+            if delay is None:
+                raise
+        time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------- DNS
@@ -163,13 +177,17 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
         stage.progress(0, f"certificate logs for {domain}")
         ct_names: set[str] = set()
         wildcards: set[str] = set()
+        ct_failed = False
         if sub.get("use_crtsh", True):
             try:
                 monitor.log(f"looking up {domain} in certificate logs (crt.sh)")
                 ct_names, wildcards = parse_crtsh(crtsh(client, domain), domain)
                 monitor.log(f"certificate logs list {len(ct_names)} names")
             except (httpx.HTTPError, ValueError) as e:
-                res.errors.append(f"crt.sh lookup for {domain} failed: {e}")
+                ct_failed = True
+                hint = (" (crt.sh also answers 404 when it has no certificates for a domain)"
+                        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404 else "")
+                res.errors.append(f"crt.sh lookup for {domain} failed: {e}{hint}")
         wc_ips = wildcard_ips(resolver, domain)
         names = {n: True for n in ct_names}
         # names to look at explicitly (used to re-test one finding)
@@ -186,10 +204,14 @@ def run(cfg: dict, scope: Scope, client: httpx.Client | None = None,
             stage.check()
             stage.progress(n / len(names), f"DNS {n}/{len(names)}")
             rec = resolve(resolver, name)
-            if not rec["status"].startswith("error"):
+            wildcard_only = wc_ips and rec["status"] == "ok" and set(rec["a"]) <= wc_ips
+            # Without the certificate logs we can't tell whether a name that is gone or only hits
+            # the wildcard came from them, and so whether a stale_ct_name finding still holds.
+            depends_on_ct = ct_failed and not from_ct and (rec["status"] != "ok" or wildcard_only)
+            if not rec["status"].startswith("error") and not depends_on_ct:
                 checked.append(name)
             # with wildcard DNS, brute-forced names that only hit the wildcard are noise
-            if not from_ct and wc_ips and rec["status"] == "ok" and set(rec["a"]) <= wc_ips:
+            if not from_ct and wildcard_only:
                 continue
             if not from_ct and rec["status"] != "ok" and rec["status"] != "dangling_cname":
                 continue

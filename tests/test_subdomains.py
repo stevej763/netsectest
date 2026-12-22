@@ -1,6 +1,12 @@
+import httpx
+import pytest
+
 from sectest.findings import Severity
 from sectest.scanners.external import internetdb_findings
-from sectest.scanners.subdomains import classify, parse_crtsh
+from sectest import store
+from sectest.scanners import subdomains
+from sectest.scanners.subdomains import classify, crtsh, parse_crtsh
+from sectest.scope import Scope
 
 
 def test_parse_crtsh():
@@ -12,6 +18,55 @@ def test_parse_crtsh():
     names, wild = parse_crtsh(entries, "example.com")
     assert names == {"example.com", "www.example.com", "jellyfin.example.com"}
     assert wild == {"example.com"}
+
+
+@pytest.fixture(autouse=True)
+def no_retry_sleep(monkeypatch):
+    monkeypatch.setattr(subdomains, "CRTSH_RETRY_DELAYS", (0, 0))
+
+
+def _client(*responses):
+    """Serves the given (status, kwargs) responses in order, repeating the last."""
+    calls = []
+
+    def handle(req):
+        calls.append(req)
+        status, kw = responses[min(len(calls), len(responses)) - 1]
+        return httpx.Response(status, **kw)
+    return httpx.Client(transport=httpx.MockTransport(handle)), calls
+
+
+def test_crtsh_retries_flaky_404_and_5xx():
+    ok = (200, {"json": [{"name_value": "a.example.com"}]})
+    client, calls = _client((404, {"html": "Not Found"}), (503, {}), ok)
+    assert crtsh(client, "example.com") == [{"name_value": "a.example.com"}]
+    assert len(calls) == 3
+
+
+def test_crtsh_gives_up():
+    client, calls = _client((404, {"html": "Not Found"}))
+    with pytest.raises(httpx.HTTPStatusError):
+        crtsh(client, "example.com")
+    assert len(calls) == 3
+    client, calls = _client((400, {}))  # not worth retrying
+    with pytest.raises(httpx.HTTPStatusError):
+        crtsh(client, "example.com")
+    assert len(calls) == 1
+
+
+def test_failed_ct_lookup_does_not_mark_ct_findings_fixed(monkeypatch):
+    dns = {"www.example.com": {"status": "nxdomain", "a": [], "cname": []},
+           "nas.example.com": {"status": "ok", "a": ["203.0.113.10"], "cname": []}}
+    monkeypatch.setattr(subdomains, "resolve",
+                        lambda r, n: dns.get(n, {"status": "nxdomain", "a": [], "cname": []}))
+    client, _ = _client((404, {"html": "Not Found"}))
+    cfg = {"subdomains": {"domains": ["example.com"]}}
+    res = subdomains.run(cfg, Scope(domains=["example.com"]), client=client, resolver=object())
+    assert any("crt.sh lookup for example.com failed" in e and "no certificates" in e for e in res.errors)
+    # www might be a stale CT name we couldn't confirm: its finding must stay open
+    assert not store.covered("subdomains.stale_ct_name", "www.example.com", res)
+    # nas resolves, so its findings don't depend on the certificate logs
+    assert store.covered("subdomains.found", "nas.example.com", res)
 
 
 def checks(f):
