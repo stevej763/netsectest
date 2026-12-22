@@ -26,7 +26,13 @@ Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same versio
   a test in `tests/test_nmap.py`. Don't allow `--open`: hosts drop out of the XML and their
   findings can never be marked fixed.
 - **"Fixed" means re-checked.** A finding's id is `check|target`. It only becomes fixed when
-  `store.covered()` says the new result looked at that host and port again.
+  `store.covered()` says the new result looked at that host and port again. The traffic capture is
+  passive, so it lists in `data["checked"]` only what it saw again without the problem (`check|*` for a
+  whole check); not seeing something for five minutes proves nothing.
+- **Captures listen only to in-scope segments** (`scanners/traffic.py` `run`): every IPv4 network on the
+  interface must be in `scope.networks`. Packet contents stay in memory; findings and the summary never
+  hold passwords, usernames or URLs. tcpdump gets no user-supplied arguments except a validated
+  interface name (`netif.IFACE_NAME`), so there is no filter or output-file option to smuggle in.
 - **The page never builds HTML from strings.** Banners and hostnames come from the network;
   `web/static/app.js` builds DOM nodes with `h()`. No build step.
 - **Log lines are sanitised** (`Engine._say` strips unprintable characters). Never log the
@@ -41,8 +47,9 @@ Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same versio
 
 ## Container
 
-- Runs as `sectest` (uid 1000) with no capabilities. Only the nmap binary has `cap_net_raw`
+- Runs as `sectest` (uid 1000) with no capabilities. Only the nmap and tcpdump binaries have `cap_net_raw`
   (file capability), and `NMAP_PRIVILEGED=1` makes nmap and `nmap._privileged()` use SYN scans.
+  Promiscuous capture works with `NET_RAW` alone.
   Compose adds only `NET_RAW`; `NET_ADMIN` is not needed.
 - Docker Desktop LAN scans go through NAT and are unreliable: phantom hosts, no ARP. To test
   raw-socket behaviour on a Mac, scan a throwaway container on a private `docker network`, and
@@ -53,7 +60,9 @@ Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same versio
 
 - LAN findings are keyed by IP, so a DHCP change shows as fixed + new and loses marks.
   Keying assets by MAC address is the planned fix.
-- No IPv6: the LAN scan and the public-IP lookup are IPv4 only.
+- No IPv6: the LAN scan and the public-IP lookup are IPv4 only. The capture counts IPv6 packets but
+  only analyses IPv4 devices.
+- The capture is time-boxed and blocks other scans while it runs; there is no continuous monitoring yet.
 - Dangling CNAMEs are only caught when the target is NXDOMAIN, not unclaimed cloud services.
 - The CLI and the dashboard can scan at the same time, and starting the dashboard marks a
   running CLI scan as interrupted.

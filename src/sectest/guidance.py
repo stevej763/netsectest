@@ -72,6 +72,49 @@ _CHECKS: dict[str, tuple[str, list[str]]] = {
                                  ["Nothing to fix. Use a wildcard certificate if you want to keep future names private."]),
     "subdomains.wildcard_dns": ("Every name under this domain resolves.", ["Fine if your proxy rejects unknown hostnames."]),
     "subdomains.found": ("Part of your public inventory.", []),
+    "traffic.plaintext_login": (
+        "The login crossed the network unencrypted. Anyone who can see the traffic (a compromised device on the "
+        "LAN, someone on your Wi-Fi, or anything between you and an internet server) can read it and reuse it. "
+        "sectest did not keep the password.",
+        ["Switch the service to its TLS version: HTTPS through your reverse proxy, FTPS or SFTP, IMAPS (993), "
+         "POP3S (995), SMTP on 465 or with STARTTLS, MQTT over TLS (8883), SNMPv3.",
+         "Change the password, since it has been sent in the clear.",
+         "This closes once a capture sees the same port speaking TLS. If you retire the port instead, mark this "
+         "as expected."]),
+    "traffic.dns_bypass": (
+        "Lookups that skip your own resolver skip its ad and malware blocking and its logs. Devices that ignore "
+        "the DNS server DHCP gives them are often smart TVs or IoT gadgets with a resolver built in, or browsers "
+        "using DNS over HTTPS.",
+        ["In the router's firewall, block outbound port 53 and 853 from everything except your resolver, or "
+         "redirect port 53 to it.",
+         "For browsers, turn off secure DNS / DNS over HTTPS, or set it to use your resolver.",
+         "Your resolvers are listed in traffic.dns_servers in config.yaml."]),
+    "traffic.llmnr_nbns": (
+        "When a normal DNS lookup fails, this device shouts the name to the whole LAN. Tools like Responder answer "
+        "those shouts and get the device to send them a Windows password hash.",
+        ["Windows: Group Policy > Computer Configuration > Administrative Templates > Network > DNS Client > "
+         "Turn off multicast name resolution.",
+         "Windows: in the network adapter's IPv4 > Advanced > WINS settings, choose Disable NetBIOS over TCP/IP.",
+         "Linux: set LLMNR=no in /etc/systemd/resolved.conf."]),
+    "traffic.risky_outbound": (
+        "SMB and NetBIOS to the internet can send Windows password hashes to whoever runs the server. Telnet is "
+        "unencrypted, and IRC is a common way for malware to take orders.",
+        ["Find out what on the device made the connection.",
+         "Block outbound TCP 135, 137-139 and 445 at the router; there is almost never a reason to allow them.",
+         "If the device looks compromised, take it off the network and reinstall it."]),
+    "traffic.arp_conflict": (
+        "Two network cards answered for the same address. That is either an address conflict, or ARP spoofing: a "
+        "machine claiming to be another, often the router, so traffic passes through it.",
+        ["Look up both MAC addresses in your router's client list to see which devices they are.",
+         "If one is unknown, unplug it or block it, then check who has been on your network.",
+         "Give fixed addresses as DHCP reservations so devices can't clash."]),
+    "traffic.rogue_dhcp": (
+        "DHCP tells every device which router and DNS server to use. A second DHCP server, whether a misconfigured "
+        "access point or an attacker, can send devices through itself.",
+        ["Find the device by its MAC address and turn its DHCP server off (access points and mesh nodes often have "
+         "one on by default).",
+         "List your real DHCP server in traffic.dhcp_servers in config.yaml.",
+         "Managed switches can block DHCP replies from other ports (DHCP snooping)."]),
 }
 
 

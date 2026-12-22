@@ -1,6 +1,6 @@
 """sectest command line.
 
-  sectest scan lan|external|subdomains|all [-c config.yaml]
+  sectest scan lan|external|subdomains|traffic|all [-c config.yaml]   (all = the three active scans)
   sectest scope check <target>
   sectest serve [--host 127.0.0.1] [--port 8787]
 """
@@ -12,12 +12,14 @@ import sys
 from . import __version__
 from .config import load_config, report_dir
 from .findings import Severity
+from .monitor import Monitor
 from .report import print_summary, write_json
 from .scope import OutOfScopeError
-from .scanners import external, lan, subdomains
+from .scanners import external, lan, subdomains, traffic
 from .store import Store
 
-SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.run}
+SCANNERS = {"lan": lan.run, "external": external.run, "subdomains": subdomains.run, "traffic": traffic.run}
+ACTIVE = ["lan", "external", "subdomains"]  # "all": the traffic capture takes minutes and is asked for by name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         from .web import serve
         return serve(args.config, args.host, args.port)
 
-    names = list(SCANNERS) if args.which == "all" else [args.which]
+    names = ACTIVE if args.which == "all" else [args.which]
     results, checks = [], []
     out_dir = report_dir(cfg)
     store = Store(out_dir / "sectest.db")  # shared with the dashboard
@@ -66,7 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     for n in names:
         print(f"running {n} scan...", file=sys.stderr)
         try:
-            results.append(SCANNERS[n](cfg, scope))
+            if n == "traffic":  # minutes of silence otherwise
+                monitor = Monitor(on_log=lambda text: print("  " + "".join(c if c.isprintable() else "?" for c in text),
+                                                            file=sys.stderr))
+                results.append(SCANNERS[n](cfg, scope, monitor=monitor))
+            else:
+                results.append(SCANNERS[n](cfg, scope))
             checks.append({"name": n, "status": "done", "error": "; ".join(results[-1].errors)})
         except OutOfScopeError as e:
             print(f"refused: {e}", file=sys.stderr)

@@ -9,6 +9,7 @@ const CHECKS = {
   lan: ["LAN sweep", "Hosts, open ports, service versions"],
   external: ["External exposure", "What the internet can reach on your WAN IP"],
   subdomains: ["Subdomains", "DNS + certificate logs, proxy routing"],
+  traffic: ["Traffic capture", "Listens for plaintext logins, DNS bypass, rogue DHCP"],
 };
 const SOON = [["TLS & headers", "Certs, ciphers, HSTS, CSP"], ["Proxy bypass", "Direct-IP access, host-header tricks"],
   ["Default logins", "Tries vendor defaults; may lock accounts"]];
@@ -152,7 +153,7 @@ async function overview() {
   const g = o.grade, s = o.surface;
   const ended = { done: "finished", failed: "failed", stopped: "was stopped", interrupted: "was interrupted" }[run.status] || run.status;
   const problems = run.checks.filter((c) => c.error);
-  const missing = Object.keys(CHECKS).filter((c) => !o.coverage[c]).map((c) => CHECKS[c][0]);
+  const missing = Object.keys(CHECKS).filter((c) => c !== "traffic" && !o.coverage[c]).map((c) => CHECKS[c][0]);
   const ports = s.wan.flatMap((w) => w.ports), odd = ports.filter((p) => !p.expected);
   const trend = !g.previous ? "First graded scan" : g.previous === g.letter ? "Same as last scan"
     : `${g.previous > g.letter ? "Up" : "Down"} from ${g.previous} last scan`;
@@ -357,7 +358,7 @@ function askNote(done) {
 // ------------------------------------------------------------------- scan
 async function scan() {
   const runs = (await load("runs")).runs;
-  const form = { checks: new Set(Object.keys(CHECKS)), intensity: "normal", scope: [] };
+  const form = { checks: new Set(["lan", "external", "subdomains"]), intensity: "normal", scope: [] };  // a capture takes minutes: opt in
   const summary = h("ul", {}), start = h("button", { class: "btn primary block" }, "Start scan");
   const scopeList = h("div", { class: "lines", style: "margin-top:10px" });
   const area = h("textarea", { id: "tg", class: "mono mid", rows: 4, spellcheck: false, value: config.defaults.join("\n") });
@@ -381,11 +382,14 @@ async function scan() {
   function summarise() {
     const has = (kind) => form.checks.has(kind) ? form.scope.filter((t) => t.ok && t.kind === kind).map((t) => t.target) : [];
     const lan = has("lan"), ext = has("external"), sub = has("subdomains"), refused = form.scope.filter((t) => !t.ok).length;
-    const used = Object.keys(CHECKS).filter((k) => has(k).length);
-    const empty = [...form.checks].filter((k) => !has(k).length);
+    const listen = form.checks.has("traffic");
+    const used = Object.keys(CHECKS).filter((k) => k === "traffic" ? listen : has(k).length);
+    const empty = [...form.checks].filter((k) => k !== "traffic" && !has(k).length);
     const past = runs.find((r) => r.status === "done" && r.intensity === form.intensity && r.checks.map((c) => c.name).join() === used.join());
     const items = [lan.length && `Port scan of ${lan.join(", ")}`, ext.length && `Port scan of your WAN IP, ${ext.join(", ")}`,
-      sub.length && `DNS lookups for ${sub.join(", ")} and subdomains`, used.length && "No exploits, no password guessing",
+      sub.length && `DNS lookups for ${sub.join(", ")} and subdomains`,
+      listen && `Listen to traffic on ${config.traffic.interface} for ${mmss(config.traffic.duration)}, sending nothing`,
+      used.length && "No exploits, no password guessing",
       refused && `${plural(refused, "target")} refused (outside scope)`,
       empty.length && `Skipped, no matching target: ${empty.map((k) => CHECKS[k][0]).join(", ")}`,
       past && `Took ${duration(past)} last time`, !used.length && "Nothing to scan yet: pick a check and an in-scope target"].filter(Boolean);
@@ -439,7 +443,7 @@ async function scan() {
     h("div", { class: "cols" },
       h("div", { class: "wide stack" },
         step(1, "What to test", h("div", { class: "checks" },
-          Object.entries(CHECKS).map(([k, [t, d]]) => h("label", { class: "check" }, h("input", { type: "checkbox", checked: true,
+          Object.entries(CHECKS).map(([k, [t, d]]) => h("label", { class: "check" }, h("input", { type: "checkbox", checked: form.checks.has(k),
             onchange: (e) => { form.checks[e.target.checked ? "add" : "delete"](k); summarise(); } }), h("span", {}, h("b", {}, t), h("span", { class: "small muted" }, d)))),
           SOON.map(([t, d]) => h("label", { class: "check off" }, h("input", { type: "checkbox", disabled: true }),
             h("span", {}, h("b", {}, t, " ", chip("", "Phase 2")), h("span", { class: "small" }, d)))))),
@@ -469,13 +473,112 @@ async function assets() {
   view = { onScanEnd: assets };
 }
 
-function traffic() {
-  put(main, header("Traffic", "Not built yet. This arrives in Phase 3."),
-    h("section", { class: "card stack" }, h("h2", {}, "What this page will show"),
-      h("ul", {}, ["Traffic volume over time, with spikes called out", "Alerts for plaintext logins, new outbound destinations and DNS that skips Pi-hole",
-        "Which devices talk the most, and how much of it is encrypted"].map((t) => h("li", {}, t))),
-      h("div", { class: "note" }, "Capturing on one machine only sees its own traffic and broadcasts. To see every device, a managed switch needs to mirror traffic to that machine.")));
-  view = {};
+// ---------------------------------------------------------------- traffic
+const bytes = (n) => n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(1)} KB` : n < 1e9 ? `${(n / 1e6).toFixed(1)} MB` : `${(n / 1e9).toFixed(2)} GB`;
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+// a percentage that never rounds a little plaintext away: 0.3% shows as "<1%", 99.7% as ">99%"
+const share = (part, whole) => {
+  const p = whole ? 100 * part / whole : 0;
+  return p > 0 && p < 1 ? "<1" : p > 99 && p < 100 ? ">99" : String(Math.round(p));
+};
+const MIRROR = "On a switched network one machine only sees its own traffic and broadcasts. To see every device, have a managed switch mirror the router's port to this machine.";
+
+async function traffic() {
+  const t = await load("traffic"), d = t.latest;
+  const capture = h("button", { class: "btn primary", disabled: !!status.current,
+    onclick: attempt(async () => { capture.disabled = true; await launch("scan", { checks: ["traffic"], targets: [] }, "manual"); }) },
+    status.current ? "Scan running" : "Capture now");
+  const lede = `Listens on ${t.interface} for ${mmss(t.duration)} and sends nothing. Packet contents are looked at in memory and thrown away.`;
+  view = { onScanEnd: traffic, onStatus: () => { capture.disabled = !!status.current; capture.textContent = status.current ? "Scan running" : "Capture now"; } };
+  if (!d) {
+    put(main, header("Traffic", "Nothing captured yet.", capture),
+      h("section", { class: "card stack" }, h("h2", { style: "margin:0" }, "What a capture shows"),
+        h("ul", {}, ["Traffic volume over time, with spikes called out", "Plaintext logins, DNS that skips your resolver, rogue DHCP servers and ARP spoofing",
+          "Which devices talk the most, where to, and how much of it is encrypted"].map((x) => h("li", {}, x))),
+        h("p", { class: "muted" }, lede), h("div", { class: "note" }, MIRROR)));
+    return;
+  }
+  const enc = d.encryption, total = enc.encrypted + enc.plaintext + enc.unknown;
+  const findings = d.findings;
+  put(main,
+    header("Traffic", `Listened on ${d.interface} for ${mmss(d.seconds)}, ${when(d.finished)}.`, capture),
+    !d.sees_others && h("div", { class: "note" }, `This capture only saw this machine's own traffic and broadcasts. ${MIRROR}`),
+    d.errors.length > 0 && h("div", { class: "note bad" }, d.errors.map((e) => h("div", {}, e))),
+    h("section", { class: "tiles", "aria-label": "Capture summary" },
+      h("div", { class: "card" }, h("div", { class: "mid muted" }, "Volume"), h("div", { class: "big" }, bytes(d.bytes)),
+        h("div", { class: "mid muted" }, `${d.packets.toLocaleString()} packets`)),
+      h("div", { class: "card" }, h("div", { class: "mid muted" }, "Encrypted"), h("div", { class: "big" }, `${share(enc.encrypted, total)}%`),
+        h("div", { class: "bar", "aria-hidden": "true" }, [["enc", enc.encrypted], ["plain", enc.plaintext], ["unk", enc.unknown]].filter(([, n]) => n)
+          .map(([k, n]) => { const x = h("div", { class: k }); x.style.flex = n; return x; })),
+        h("div", { class: "row small muted" }, h("span", {}, `${share(enc.plaintext, total)}% plaintext`), h("span", {}, `${share(enc.unknown, total)}% unknown`))),
+      h("div", { class: "card" }, h("div", { class: "mid muted" }, "Devices seen"), h("div", { class: "big" }, d.devices.length),
+        h("div", { class: "mid muted" }, d.networks.join(", "))),
+      h("div", { class: "card" }, h("div", { class: "mid muted" }, "Traffic findings open"), h("div", { class: "big" + (findings.length ? " warn" : "") }, findings.length),
+        findings.length ? h("a", { class: "mid", href: `#/findings/${findings[0].id}` }, findings[0].title) : h("div", { class: "mid muted" }, "Nothing open"))),
+    volume(d),
+    trafficDevices(d, t.dns_servers),
+    destinations(d),
+    h("section", { class: "card" }, h("h2", {}, "Past captures"), h("div", { class: "lines" }, t.history.map((c) => h("div", { class: "between" },
+      h("span", {}, cap(when(c.finished)), h("span", { class: "muted" }, ` · ${c.interface}, ${mmss(c.seconds || 0)}`)),
+      h("span", { class: "muted" }, `${bytes(c.bytes)} · ${plural(c.devices, "device")}`))))));
+}
+
+// Bytes per time slot as bars; slots that stand out are drawn and listed as spikes.
+function volume(d) {
+  const used = d.timeline.slice(0, Math.max(1, Math.ceil(d.seconds / d.bucket)));
+  const top = Math.max(...used, 1);
+  const hot = new Set(d.spikes.flatMap((s) => Array.from({ length: (s.end - s.start) / d.bucket }, (_, i) => s.start / d.bucket + i)));
+  const bars = used.map((n, i) => {
+    const bar = h("div", { class: hot.has(i) ? "spike" : "", title: `${mmss(i * d.bucket)}–${mmss((i + 1) * d.bucket)}: ${bytes(n)}${hot.has(i) ? " (spike)" : ""}` });
+    bar.style.height = `${Math.max(n ? 2 : 0, 100 * n / top)}%`;
+    return bar;
+  });
+  const who = (s) => s.device ? `, mostly ${s.device_name ? `${s.device_name} (${s.device})` : s.device}` : "";
+  return h("section", { class: "card" },
+    h("div", { class: "row", style: "margin-bottom:12px" }, h("h2", {}, "Volume over time"),
+      h("span", { class: "mid muted" }, `${bytes(d.bytes)} in ${mmss(d.seconds)}, in ${d.bucket}-second steps`)),
+    h("div", { class: "chart-y small muted" }, `${bytes(top)} per step`),
+    h("div", { class: "chart", role: "img", "aria-label": `Traffic volume over ${mmss(d.seconds)}. Peak ${bytes(top)} per ${d.bucket} seconds. ${d.spikes.length ? plural(d.spikes.length, "spike") : "No spikes"}.` }, bars),
+    h("div", { class: "between row small muted", style: "margin-top:6px" }, h("span", {}, "0:00"), h("span", {}, mmss(d.seconds))),
+    d.spikes.length ? h("div", { class: "lines", style: "margin-top:12px" }, d.spikes.map((s) => h("div", {}, chip("high", "Spike"),
+      h("span", {}, `${mmss(s.start)}–${mmss(s.end)}: ${bytes(s.bytes)}, ${s.baseline ? `${Math.round(s.bytes / s.baseline)}× the usual` : "from almost nothing"}${who(s)}`))))
+      : h("p", { class: "small muted", style: "margin-top:12px" }, "No spikes: nothing stood out above the usual level."));
+}
+
+function trafficDevices(d, dnsServers) {
+  // what the device connected to, or (when it is the server) who connected to it and on which port
+  const label = (p) => p.served ? `${p.label || p.address} → :${p.port}` : `${p.label || p.address}:${p.port}`;
+  const rows = d.devices.slice(0, 40).map((x) => {
+    const sent = x.encrypted + x.plaintext + x.unknown;
+    const resolvers = [...Object.keys(x.resolvers), ...Object.keys(x.encrypted_dns)];
+    return h("tr", {},
+      h("th", { scope: "row" }, x.name || x.address, h("div", { class: "mono small muted" }, [x.name && x.address, x.mac].filter(Boolean).join(" · "))),
+      h("td", { class: "mono mid" }, bytes(x.sent)), h("td", { class: "mono mid" }, bytes(x.received)),
+      h("td", { class: "mid" }, sent ? `${share(x.encrypted, sent)}%` : "–", x.plaintext > 0 && h("div", { class: "small muted" }, `${bytes(x.plaintext)} plaintext`)),
+      h("td", { class: "small" }, h("div", { class: "lines" }, x.top.slice(0, 3).map((p) => h("div", {}, h("span", { class: "mono" }, label(p)),
+        p.kind === "plaintext" && chip("medium", "plaintext"))))),
+      h("td", { class: "small mono" }, resolvers.length ? resolvers.map((r) => h("div", { class: dnsServers.length && !dnsServers.includes(r) ? "warn" : "" }, r)) : h("span", { class: "muted" }, "–")),
+      h("td", {}, x.findings ? h("a", { href: `#/findings?q=${encodeURIComponent(x.address)}` }, x.findings) : "0"));
+  });
+  return h("section", { class: "card" }, h("div", { class: "row", style: "margin-bottom:12px" }, h("h2", {}, "Devices"),
+    h("span", { class: "mid muted" }, "Busiest first. Encrypted is the share of this device's traffic that was TLS, SSH, QUIC or a VPN.")),
+    rows.length ? table(["Device", "Sent", "Received", "Encrypted", "Talks to most", "DNS sent to", "Findings"], rows)
+      : h("p", { class: "muted" }, "No in-scope devices were seen."),
+    !dnsServers.length && rows.length > 0 && h("p", { class: "small muted", style: "margin-top:10px" },
+      "Set traffic.dns_servers in config.yaml to your Pi-hole or router, and DNS sent anywhere else is flagged."));
+}
+
+function destinations(d) {
+  const list = d.destinations, shown = list.slice(0, 30), fresh = list.filter((x) => x.new).length;
+  return h("section", { class: "card" }, h("div", { class: "row", style: "margin-bottom:12px" }, h("h2", {}, "Internet destinations"),
+    h("span", { class: "mid muted" }, d.first ? "New destinations are marked from your second capture on." : `${fresh} not seen in earlier captures`)),
+    shown.length ? table(["Destination", "Volume", "From", "Ports"], shown.map((x) => h("tr", {},
+      h("th", { scope: "row" }, h("span", { class: "mono mid" }, x.name || x.address), " ", x.new && chip("", "new"),
+        x.name && h("div", { class: "mono small muted" }, x.address)),
+      h("td", { class: "mono mid" }, bytes(x.bytes)), h("td", { class: "small" }, x.device_names.join(", ")),
+      h("td", { class: "mono small" }, x.ports.join(" ")))))
+      : h("p", { class: "muted" }, "No traffic to the internet was seen."),
+    list.length > shown.length && h("p", { class: "small muted", style: "margin-top:10px" }, `${list.length - shown.length} smaller destinations not shown.`));
 }
 
 function settings() {

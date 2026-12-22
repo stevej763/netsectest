@@ -39,6 +39,20 @@ subdomains:
   # Your reverse proxy's public IP(s). Subdomains resolving elsewhere get flagged.
   proxy_ips: []
 
+# Passive traffic capture: `sectest scan traffic`, or "Traffic capture" in the dashboard. It listens and
+# sends nothing, but it reads everyone's traffic on the segment, so the interface's network must be inside
+# scope.networks. Packet contents are inspected in memory and never written to disk.
+traffic:
+  interface: auto          # the default route's interface, or a name like eth0
+  duration: 300            # seconds to listen (10 to 86400)
+  promiscuous: true        # also pick up frames not addressed to this machine (needs a mirror port to matter)
+  snaplen: 1024            # bytes kept per packet; enough for login and DNS checks
+  # Your own resolvers (Pi-hole, router). DNS, DNS over TLS and known DNS-over-HTTPS servers used by
+  # anything else is flagged. Leave empty to only list who each device asks.
+  dns_servers: []
+  # Your real DHCP server(s). Replies from anything else are flagged high. Empty: flagged when more than one answers.
+  dhcp_servers: []
+
 # Optional: makes the dashboard's attack surface map easier to read.
 network:
   reverse_proxy: null            # LAN address of your reverse proxy, e.g. 192.168.1.10
