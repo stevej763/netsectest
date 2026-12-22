@@ -38,6 +38,8 @@ async function api(path, body, method = body === undefined ? "GET" : "POST") {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const out = await res.json().catch(() => ({}));
+  // the session ended (signed out elsewhere, expired, password changed): back to the sign-in page
+  if (res.status === 401 && !path.startsWith("auth/")) { signedOut("Your session ended. Sign in again."); throw SIGNED_OUT; }
   if (!res.ok) throw new Error(out.error || `Request failed (${res.status})`);
   return out;
 }
@@ -45,6 +47,7 @@ async function api(path, body, method = body === undefined ? "GET" : "POST") {
 // Load data for a page. If the user has moved on by the time it arrives, the page must not draw.
 let visit = 0;
 const STALE = Symbol("stale");
+const SIGNED_OUT = Symbol("signed out");
 async function load(path) {
   const mine = visit;
   const out = await api(path);
@@ -61,7 +64,7 @@ function toast(text, bad = false) {
   toastTimer = setTimeout(() => (t.className = ""), 6000);
 }
 const attempt = (fn) => async (...args) => {
-  try { await fn(...args); } catch (e) { if (e !== STALE) toast(e.message, true); }
+  try { await fn(...args); } catch (e) { if (e !== STALE && e !== SIGNED_OUT) toast(e.message, true); }
 };
 
 function when(iso) {
@@ -115,6 +118,7 @@ async function launch(path, body, kind) {
 }
 async function poll() {
   clearTimeout(pollTimer);
+  if (!signedIn) return;
   try {
     status = await api("status");
     const cur = status.current;
@@ -131,7 +135,7 @@ async function poll() {
     view.onStatus?.();
   } catch (e) { /* server briefly away: keep polling */ }
   clearTimeout(pollTimer);
-  pollTimer = setTimeout(poll, status.current ? 1500 : 10000);
+  if (signedIn) pollTimer = setTimeout(poll, status.current ? 1500 : 10000);
 }
 
 // --------------------------------------------------------------- overview
@@ -459,6 +463,7 @@ function settings() {
         h("span", { class: "mono" }, config.config_path), " on the machine running sectest, then reload this page.")),
     h("section", { class: "card" }, h("h2", {}, "Weekly scan"), h("p", {}, config.schedule.enabled ? `On. Next run ${nextText(config.schedule.next)}. ` : "Off. ", h("a", { href: "#/scan" }, "Change"))),
     h("section", { class: "card" }, h("h2", {}, "Alerts"), h("p", {}, config.alerts ? "On, using alerts.webhook_url from config.yaml." : "Off. Set alerts.webhook_url in config.yaml, for example to an ntfy topic URL.")),
+    account(),
     h("p", { class: "small muted" }, `sectest ${config.version}`));
   view = {};
 }
@@ -478,18 +483,123 @@ async function route() {
     if (mine !== visit) return;
     await (pages[page] || overview)();
   } catch (e) {
-    if (e === STALE || mine !== visit) return;
+    if (e === STALE || e === SIGNED_OUT || mine !== visit) return;
     put(main, header("Something went wrong", e.message));
   }
 }
 let shown = "";
 addEventListener("hashchange", async () => {
+  if (!signedIn) return;
   const page = location.hash.split(/[/?]/)[1];
   const moved = page !== shown;
   shown = page;
   await route();
   if (moved) { scrollTo(0, 0); main.focus({ preventScroll: true }); }
 });
-shown = location.hash.split(/[/?]/)[1] || "overview";
-await poll();
-await route();
+
+// ---------------------------------------------------------------- sign-in
+// Without SECTEST_PASSWORD there is no sign-in (localhost only) and me.auth is false.
+let me = null, signedIn = false;
+
+async function whoami() {
+  const res = await fetch("/api/auth/me", { headers: { Accept: "application/json" } });
+  if (res.status === 401) return null;
+  if (!res.ok) throw new Error(`Could not check sign-in (${res.status})`);
+  return res.json();
+}
+
+// Ask the server who is signed in, then show the sign-in page, the choose-a-password page or the app.
+async function enter() {
+  try { me = await whoami(); } catch (e) {
+    return authPage("Can't reach sectest", "Is the dashboard running? Check it, then try again.",
+      h("button", { class: "btn primary block", onclick: enter }, "Try again"));
+  }
+  if (!me) return signedOut();
+  if (me.password_change_required) {
+    return authPage("Choose your password",
+      "You signed in with SECTEST_PASSWORD. Choose your own password to continue; SECTEST_PASSWORD stops working once you do.",
+      passwordForm("SECTEST_PASSWORD", enter));
+  }
+  signedIn = true;
+  document.body.classList.remove("signed-out");
+  put($("#nav-user"), me.auth && [h("span", {}, "Signed in as ", h("b", {}, me.username)),
+    h("button", { class: "pill", onclick: attempt(signOut) }, "Sign out")]);
+  shown = location.hash.split(/[/?]/)[1] || "overview";
+  await poll();
+  await route();
+}
+
+function signedOut(note) {
+  signedIn = false;
+  visit++; // pages still loading must not draw over the sign-in form
+  clearTimeout(pollTimer);
+  running = null;
+  view = {};
+  showLogin(note);
+}
+
+async function signOut() {
+  await api("auth/logout", {});
+  me = null;
+  signedOut();
+}
+
+function authPage(title, lede, ...kids) {
+  document.body.classList.add("signed-out");
+  put(main, h("section", { class: "auth card stack" },
+    h("div", { class: "brand" }, h("img", { src: "/static/icon.svg", width: 28, height: 28, alt: "" }), "sectest"),
+    h("div", {}, h("h1", {}, title), h("p", { class: "muted", style: "margin-top:4px" }, lede)), ...kids));
+  main.querySelector("input")?.focus();
+}
+
+const input = (props) => h("input", { class: "field", required: true, ...props });
+const labelled = (text, el) => h("label", {}, text, el);
+
+// A form that shows "Working…" on its button while fn runs, and fn's error under it.
+function form(button, fn, ...fields) {
+  const btn = h("button", { class: "btn primary block", type: "submit" }, button);
+  const err = h("p", { class: "error", role: "alert" });
+  return h("form", { class: "stack", onsubmit: async (e) => {
+    e.preventDefault();
+    btn.disabled = true; btn.textContent = "Working…"; err.textContent = "";
+    try { await fn(); } catch (x) { if (x !== SIGNED_OUT) err.textContent = x.message; }
+    btn.disabled = false; btn.textContent = button;
+  } }, ...fields, btn, err);
+}
+
+function showLogin(note) {
+  const user = input({ autocomplete: "username", name: "username" });
+  const pass = input({ type: "password", autocomplete: "current-password", name: "password" });
+  authPage("Sign in", note || "Sign in to see your findings and run scans.",
+    form("Sign in", async () => {
+      await api("auth/login", { username: user.value, password: pass.value });
+      pass.value = "";
+      await enter();
+    }, labelled("Username", user), labelled("Password", pass)));
+}
+
+function passwordForm(currentLabel, done) {
+  const cur = input({ type: "password", autocomplete: "current-password" });
+  const next = input({ type: "password", autocomplete: "new-password", minLength: 10 });
+  const again = input({ type: "password", autocomplete: "new-password" });
+  const f = form("Save password", async () => {
+    if (next.value !== again.value) throw new Error("The new passwords don't match.");
+    await api("auth/password", { current_password: cur.value, new_password: next.value });
+    f.reset();
+    await done();
+  }, labelled(currentLabel, cur), labelled("New password (at least 10 characters)", next), labelled("Repeat new password", again));
+  return f;
+}
+
+function account() {
+  if (!me?.auth) {
+    return h("section", { class: "card" }, h("h2", {}, "Sign-in"),
+      h("p", {}, "Off. With no SECTEST_PASSWORD set, this page has no sign-in and only answers on localhost. Set it to use the dashboard from other machines."));
+  }
+  return h("section", { class: "card stack account" }, h("h2", { style: "margin:0" }, "Account"),
+    h("p", {}, "Signed in as ", h("b", {}, me.username), ". Changing the password signs out every other browser."),
+    passwordForm("Current password", () => toast("Password changed. Other browsers were signed out.")),
+    h("button", { class: "btn", style: "align-self:flex-start", onclick: attempt(signOut) }, "Sign out"));
+}
+
+await enter();

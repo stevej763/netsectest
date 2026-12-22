@@ -35,7 +35,7 @@ credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic cap
 ```bash
 cp config.example.yaml config.yaml   # edit scope, targets, domains
 mkdir -p reports                      # on Linux, or Docker creates it as root and the container can't write
-echo "SECTEST_PASSWORD=$(openssl rand -hex 16)" > .env
+echo "SECTEST_PASSWORD=$(openssl rand -hex 16)" > .env   # first sign-in only; you then choose your own
 echo "SECTEST_PORT=8787" >> .env      # dashboard port; change it if 8787 is taken
 docker compose up -d --build          # dashboard on http://<this machine>:8787
 
@@ -72,8 +72,20 @@ sectest -c config.yaml serve          # http://localhost:8787
 ```
 
 * The page can start scans and lists your weak spots, so it listens on localhost only
-  unless `SECTEST_PASSWORD` is set. Any username works. Basic auth is readable on plain
-  HTTP: put it behind your TLS reverse proxy, and don't expose it to the internet.
+  unless `SECTEST_PASSWORD` is set. With it set, the page asks you to sign in.
+* **First sign-in:** sign in as `admin` (or `SECTEST_USERNAME`) with `SECTEST_PASSWORD`, and
+  you're asked to choose your own password straight away. It's stored hashed in
+  `reports/sectest.db`, and from then on only it works: `SECTEST_PASSWORD` stays set but no
+  longer signs in. Change it under *Scope & settings*; that signs out every other browser.
+* Sessions end after 12 hours unused, after 7 days in any case, and when the dashboard
+  restarts. Ten wrong passwords from one address lock it out for 15 minutes. Behind a reverse
+  proxy every visitor shares the proxy's address, so a lockout there locks you out too.
+* The session cookie is only marked `Secure` when the dashboard itself serves HTTPS. Passwords
+  are readable on plain HTTP: put it behind your TLS reverse proxy, and don't expose it to the
+  internet.
+* Forgot the password? Stop the dashboard, run
+  `sqlite3 reports/sectest.db "DELETE FROM settings WHERE key='auth'"`, start it again and sign
+  in with `SECTEST_PASSWORD`.
 * Scope is read-only in the browser. Edit `config.yaml` and reload the page.
 * A finding is only marked fixed when a scan looked at that exact target again. A host
   that was switched off, or a port outside the scanned range, stays open.

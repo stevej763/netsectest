@@ -2,15 +2,15 @@
 
 This page can start scans and lists your weak spots, so:
   * it listens on localhost unless a password is set
+  * with a password, everything but the page itself, its static files and the sign-in API needs a
+    session (see auth.py)
   * without a password only localhost Host headers are accepted (stops DNS rebinding)
-  * every change needs an X-Sectest header, which other sites can't send (stops CSRF)
+  * every change needs an X-Sectest header, which other sites can't send (stops CSRF); that covers
+    signing in too
 """
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import hmac
 import ipaddress
 import json
 import logging
@@ -31,9 +31,12 @@ from ..engine import Busy, Engine
 from ..guidance import for_finding
 from ..store import Store, grade, split_port
 from ..targets import classify_all, defaults
+from .auth import COOKIE, Auth, Locked
 
 STATIC = Path(__file__).parent / "static"
 MAX_BODY = 64 * 1024
+log = logging.getLogger("sectest")
+FAIL_DELAY = 1.0  # seconds before answering a wrong password, to slow down guessing
 HEADERS = {
     "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
                                "frame-ancestors 'none'",
@@ -52,26 +55,28 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-class Guard:
-    """ASGI middleware for the three rules above, plus response headers."""
+# reachable without a session: the page shell (it shows the sign-in form) and the sign-in API
+PUBLIC = {"/", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
 
-    def __init__(self, app, password: str | None) -> None:
-        self.app, self.password = app, password
+
+class Guard:
+    """ASGI middleware for the rules above, plus response headers."""
+
+    def __init__(self, app, auth: Auth) -> None:
+        self.app, self.auth = app, auth
 
     def _refusal(self, req: Request) -> Response | None:
-        if self.password:
-            try:
-                scheme, _, value = req.headers.get("authorization", "").partition(" ")
-                given = base64.b64decode(value, validate=True).split(b":", 1)[1] if scheme.lower() == "basic" else b""
-            except (binascii.Error, ValueError, IndexError):
-                given = b""
-            if not hmac.compare_digest(given, self.password.encode()):
-                return PlainTextResponse("Password needed", 401,
-                                         {"WWW-Authenticate": 'Basic realm="sectest", charset="UTF-8"'})
-        elif not is_loopback(req.url.hostname or ""):
+        if not self.auth.enabled and not is_loopback(req.url.hostname or ""):
             return PlainTextResponse("Open the dashboard on localhost, or set a password", 403)
         if req.method not in ("GET", "HEAD") and req.headers.get("x-sectest") != "1":
             return PlainTextResponse("Missing X-Sectest header", 403)
+        path = req.url.path
+        if self.auth.enabled and path not in PUBLIC and not path.startswith("/static/"):
+            s = self.auth.session(req.cookies.get(COOKIE))
+            if s is None:
+                return JSONResponse({"error": "Sign in first"}, 401)
+            if not s.full and path != "/api/auth/password":
+                return JSONResponse({"error": "Choose a new password first"}, 403)
         return None
 
     async def __call__(self, scope, receive, send):
@@ -83,11 +88,8 @@ class Guard:
                 message["headers"] = [*message["headers"], *((k.lower().encode(), v.encode()) for k, v in HEADERS.items())]
             await send(message)
 
-        req = Request(scope)
-        refusal = self._refusal(req)
+        refusal = self._refusal(Request(scope))
         if refusal:
-            if refusal.status_code == 401 and "authorization" in req.headers:
-                await asyncio.sleep(1)  # slow down guessing
             return await refusal(scope, receive, send_with_headers)
         await self.app(scope, receive, send_with_headers)
 
@@ -261,8 +263,9 @@ class Api:
         return self.finding(fid)
 
 
-def create_app(engine: Engine, password: str | None = None) -> Guard:
+def create_app(engine: Engine, password: str | None = None, username: str = "admin", clock=None) -> Guard:
     api = Api(engine)
+    auth = Auth(engine.store, password, username, *([clock] if clock else []))
 
     def endpoint(fn, body: bool = False):
         async def handle(req: Request) -> Response:
@@ -282,11 +285,72 @@ def create_app(engine: Engine, password: str | None = None) -> Guard:
         return Response(api.report(), media_type="text/markdown",
                         headers={"Content-Disposition": f'attachment; filename="sectest-{datetime.now():%Y-%m-%d}.md"'})
 
+    def address(req: Request) -> str:
+        return req.client.host if req.client else ""
+
+    def signed_in(req: Request, token: str) -> Response:
+        res = Response(status_code=204)
+        res.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=req.url.scheme == "https")
+        return res
+
+    def credentials(body: dict, *keys: str) -> list[str]:
+        values = [body.get(k) for k in keys]
+        if not all(isinstance(v, str) for v in values):
+            raise ValueError(f"send {' and '.join(keys)}")
+        return values
+
+    async def me(req: Request) -> Response:
+        if not auth.enabled:
+            return JSONResponse({"auth": False})
+        s = auth.session(req.cookies.get(COOKIE))
+        if s is None:
+            return JSONResponse({"error": "Sign in first"}, 401)
+        return JSONResponse({"auth": True, "username": auth.username, "password_change_required": not s.full})
+
+    async def login(req: Request) -> Response:
+        if not auth.enabled:
+            return JSONResponse({"error": "No password is set, so there is nothing to sign in to"}, 404)
+        try:
+            username, password = credentials(await _body(req), "username", "password")
+            token = await run_in_threadpool(auth.login, username, password, address(req))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        except Locked:
+            log.warning("sign-in refused from %s: too many failed attempts", address(req))
+            return JSONResponse({"error": "Too many failed attempts. Try again in 15 minutes."}, 429)
+        if token is None:
+            log.warning("sign-in failed from %s", address(req))
+            await asyncio.sleep(FAIL_DELAY)
+            return JSONResponse({"error": "Wrong username or password."}, 401)
+        log.info("signed in from %s", address(req))
+        return signed_in(req, token)
+
+    async def logout(req: Request) -> Response:
+        auth.logout(req.cookies.get(COOKIE))
+        res = Response(status_code=204)
+        res.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=req.url.scheme == "https")
+        return res
+
+    async def change_password(req: Request) -> Response:
+        try:
+            current, new = credentials(await _body(req), "current_password", "new_password")
+            token = await run_in_threadpool(auth.change_password, current, new, address(req))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        except Locked:
+            return JSONResponse({"error": "Too many failed attempts. Try again in 15 minutes."}, 429)
+        log.info("password changed from %s; other sessions signed out", address(req))
+        return signed_in(req, token)
+
     async def index(req: Request) -> Response:
         return Response((STATIC / "index.html").read_text(), media_type="text/html")
 
     app = Starlette(routes=[
         Route("/", index),
+        Route("/api/auth/me", me),
+        Route("/api/auth/login", login, methods=["POST"]),
+        Route("/api/auth/logout", logout, methods=["POST"]),
+        Route("/api/auth/password", change_password, methods=["POST"]),
         Route("/api/overview", endpoint(api.overview)),
         Route("/api/findings", endpoint(api.findings)),
         Route("/api/findings/{fid}", endpoint(api.finding)),
@@ -302,7 +366,7 @@ def create_app(engine: Engine, password: str | None = None) -> Guard:
         Route("/api/schedule", endpoint(engine.set_schedule, True), methods=["PUT"]),
         Mount("/static", StaticFiles(directory=STATIC)),
     ])
-    return Guard(app, password)
+    return Guard(app, auth)
 
 
 def serve(config_path: str, host: str, port: int) -> int:
@@ -318,13 +382,16 @@ def serve(config_path: str, host: str, port: int) -> int:
     if not password and not is_loopback(host):
         print(f"error: refusing to listen on {host} without a password. Set SECTEST_PASSWORD.")
         return 1
+    username = os.environ.get("SECTEST_USERNAME") or "admin"
     store = Store(report_dir(load_config(config_path)) / "sectest.db")
     engine = Engine(config_path, store)
+    app = create_app(engine, password, username)
     engine.run_scheduler()
     print(f"dashboard on http://{'localhost' if is_loopback(host) else host}:{port}", flush=True)
+    if app.auth.enabled and app.auth.needs_setup:
+        print(f"No password chosen yet: sign in as '{username}' with SECTEST_PASSWORD, then choose one.", flush=True)
     try:
-        uvicorn.run(create_app(engine, password), host=host, port=port, log_level="warning", proxy_headers=False,
-                    server_header=False)
+        uvicorn.run(app, host=host, port=port, log_level="warning", proxy_headers=False, server_header=False)
     finally:
         engine.close()
         store.close()
