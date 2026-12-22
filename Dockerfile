@@ -11,9 +11,18 @@ RUN apt-get update \
 ENV NMAP_PRIVILEGED=1
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+# Dependencies get their own layer, keyed only on pyproject.toml, so editing the code doesn't
+# reinstall them. The cache mount keeps pip's downloads between builds without putting them in the image.
+COPY pyproject.toml ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" \
+      > /tmp/requirements.txt \
+ && pip install -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
+
+COPY README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir .
+RUN --mount=type=cache,target=/root/.cache/pip pip install --no-deps .
 
 # Config is mounted at /config/config.yaml, reports land in /reports.
 WORKDIR /data
