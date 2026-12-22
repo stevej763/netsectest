@@ -22,7 +22,9 @@ credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic cap
 
 * **Scope allowlist.** Every target (IP, CIDR, domain, auto-detected public IP)
   is checked against `scope` in `config.yaml` before anything is sent. Out of
-  scope means the run is refused (exit code 3).
+  scope means the run is refused (exit code 3). A hostname in `lan.targets` is
+  resolved first, and every address it has must be in scope; nmap is given the
+  addresses, not the name.
 * **Non-destructive.** `extra_args` only accepts timing and rate options (`-T0`–`-T5`,
   `--max-rate`, `--host-timeout`, `-e <interface>` and similar), so scripts, UDP scans,
   output files and extra targets are refused. Scans are TCP connect/SYN plus version detection.
@@ -32,7 +34,9 @@ credentials and CVE lookups, Pi-hole/DNS and VPN checks, and passive traffic cap
 
 ```bash
 cp config.example.yaml config.yaml   # edit scope, targets, domains
+mkdir -p reports                      # on Linux, or Docker creates it as root and the container can't write
 echo "SECTEST_PASSWORD=$(openssl rand -hex 16)" > .env
+echo "SECTEST_PORT=8787" >> .env      # dashboard port; change it if 8787 is taken
 docker compose up -d --build          # dashboard on http://<this machine>:8787
 
 # or from the command line; results show up in the dashboard too
@@ -75,17 +79,23 @@ sectest -c config.yaml serve          # http://localhost:8787
   that was switched off, or a port outside the scanned range, stays open.
 * Grades: A nothing high, at most 2 medium. B 3 or more medium. C 1-2 high. D 3 or more
   high, or 1 critical. F 2 or more critical, or 1 critical facing the internet.
+* Each scan step is logged: targets, live hosts, open ports, progress every 15 seconds,
+  new findings and a summary. Follow it with `docker compose logs -f`.
 * Scheduled scans need the app running. Set `alerts.webhook_url` (an ntfy topic URL
   works) to hear about new high or critical findings.
 
 ## Local development
 
 ```bash
-python -m venv .venv && . .venv/bin/activate
+python3.15 -m venv .venv && . .venv/bin/activate   # same Python as the Docker image
 pip install -e '.[dev]'
 pytest
 sectest -c config.yaml scan lan     # needs nmap installed locally
 ```
+
+Keep the venv's Python and the `FROM python:…` line in the `Dockerfile` on the same
+version. Your local nmap (e.g. from Homebrew) may be newer than the one in the image,
+so if a local scan and a container scan disagree, check that first.
 
 ## About the external scan
 

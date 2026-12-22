@@ -5,4 +5,5 @@ services:
   sectest:
     network_mode: bridge
     ports:
-      - "127.0.0.1:8787:8787"   # this computer only
+      # this computer only; the app listens on SECTEST_PORT inside the container too
+      - "127.0.0.1:${SECTEST_PORT:-8787}:${SECTEST_PORT:-8787}"

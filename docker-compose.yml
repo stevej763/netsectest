@@ -14,5 +14,6 @@ services:
       # put SECTEST_PASSWORD=... in a .env file next to this one
       SECTEST_PASSWORD: ${SECTEST_PASSWORD:?set SECTEST_PASSWORD in .env}
       TZ: ${TZ:-UTC}          # used for the weekly schedule
-    command: ["serve", "--host", "0.0.0.0", "--port", "8787"]
+    # SECTEST_PORT in .env changes the dashboard port (default 8787)
+    command: ["serve", "--host", "0.0.0.0", "--port", "${SECTEST_PORT:-8787}"]
     restart: unless-stopped
