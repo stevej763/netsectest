@@ -184,3 +184,34 @@ def test_password_hash_round_trip():
 def test_refuses_open_bind_without_password(monkeypatch):
     monkeypatch.delenv("SECTEST_PASSWORD", raising=False)
     assert serve("unused.yaml", "0.0.0.0", 1) == 1
+
+
+def test_overview_lists_names_pointing_at_the_network(tmp_path):
+    (tmp_path / "c.yaml").write_text(CONFIG + "network: {names: {192.168.1.5: Pi-hole}}\n")
+
+    def rec(*ips, cname=()):
+        return {"status": "ok", "a": list(ips), "aaaa": [], "cname": list(cname)}
+
+    def subdomains(cfg, scope, monitor):
+        records = {"home.example.com": rec("203.0.113.10"), "dns.example.com": rec("192.168.1.5"),
+                   "blog.example.com": rec("185.199.108.153", cname=["user.github.io"]),
+                   "old.example.com": {"status": "nxdomain", "a": [], "aaaa": [], "cname": []}}
+        found = [Finding("subdomains.found", Severity.INFO, n, "Subdomain resolves", evidence={"source": "ct"})
+                 for n in records if n != "old.example.com"]
+        leak = Finding("subdomains.private_ip_in_public_dns", Severity.LOW, "dns.example.com", "private")
+        return ScanResult("subdomains", "", "", {"domains": {"example.com": {"records": records, "checked": list(records)}}},
+                          [*found, leak])
+
+    engine = Engine(tmp_path / "c.yaml", Store(":memory:"), {"subdomains": subdomains})
+    c = TestClient(create_app(engine), base_url="http://localhost:8787")
+    assert c.get("/api/overview").json()["dns"] == {"configured": True, "scanned": False, "checked": None,
+                                                   "missing": ["example.com"], "names": [], "elsewhere": 0, "unresolved": 0}
+    c.post("/api/scan", json={"checks": ["subdomains"], "targets": ["example.com"]}, headers=WRITE)
+    engine.wait(5)
+    d = c.get("/api/overview").json()["dns"]
+    assert d["scanned"] and d["missing"] == [] and (d["elsewhere"], d["unresolved"]) == (1, 1)
+    by = {n["name"]: n for n in d["names"]}
+    assert sorted(by) == ["dns.example.com", "home.example.com"]
+    assert by["home.example.com"]["points"] == [{"address": "203.0.113.10", "label": "your WAN IP", "mine": True}]
+    assert by["dns.example.com"]["points"][0]["label"] == "Pi-hole on your LAN"
+    assert (by["dns.example.com"]["worst"], by["dns.example.com"]["source"]) == ("low", "ct")

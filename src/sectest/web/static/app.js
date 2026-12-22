@@ -184,6 +184,7 @@ async function overview() {
             .map(([sign, n, label]) => h("div", {}, h("div", { class: "big" + (n && label === "new" ? " warn" : "") }, n ? sign + n : "0"),
               h("div", { class: "small muted" }, label)))))),
     surface(s),
+    dnsNames(o.dns),
     h("section", { class: "card" }, h("div", { class: "row" }, h("h2", {}, "Fix these first"),
       h("a", { class: "push mid", href: "#/findings" }, `All ${plural(o.open, "finding")}`)),
       o.top.length ? table(["Severity", "Finding", "Target", "First seen", "Status"], o.top.map((f) => findingRow(f, run)))
@@ -224,6 +225,30 @@ function surface(s) {
         s.more > 0 && h("a", { class: "node", href: "#/assets" }, `${s.more} more`))),
     odd.map((p) => h("div", { class: "note bad", style: "margin-top:14px" }, `Port ${p.port} on ${p.address} is open to the internet and isn't on your expected list. `,
       p.finding && h("a", { href: `#/findings/${p.finding}` }, "See finding"))));
+}
+
+// Public DNS names that lead to this network, from the latest subdomain scan of each domain.
+function dnsNames(d) {
+  if (!d.configured) return null;
+  const head = h("div", { class: "row", style: "margin-bottom:12px" }, h("h2", {}, "Names pointing at your network"),
+    d.checked && h("span", { class: "mid muted" }, `Public DNS, as of ${when(d.checked)}`));
+  if (!d.scanned) {
+    return h("section", { class: "card" }, head, h("p", { class: "muted" }, "Run a subdomain scan to see which of your hostnames lead here."));
+  }
+  const others = [d.elsewhere && `${plural(d.elsewhere, "other name")} point${d.elsewhere === 1 ? "s" : ""} elsewhere (hosted services)`,
+    d.unresolved && `${plural(d.unresolved, "name")} in certificate logs no longer resolve${d.unresolved === 1 ? "s" : ""}`,
+    d.missing.length && `Not scanned yet: ${d.missing.join(", ")}`].filter(Boolean);
+  const rows = d.names.map((n) => h("tr", {},
+    h("th", { scope: "row", class: "mono mid" }, h("a", { href: `#/findings?q=${encodeURIComponent(n.name)}`, style: "color:inherit" }, n.name),
+      n.cname.length > 0 && h("div", { class: "small muted" }, `via ${n.cname.join(" → ")}`)),
+    h("td", {}, h("div", { class: "lines" }, n.points.map((p) => h("div", {}, h("span", { class: "mono mid" }, p.address),
+      p.mine ? h("span", { class: "small muted" }, p.label) : chip("info", "not yours"))))),
+    h("td", { class: "small muted" }, { ct: "Certificate logs", bruteforce: "Guessed" }[n.source] || ""),
+    h("td", {}, n.worst ? chip(n.worst, `${n.count} ${n.worst}`) : chip("ok", "clean"))));
+  return h("section", { class: "card" }, head,
+    rows.length ? table(["Name", "Points to", "Found in", "Findings"], rows)
+      : h("p", { class: "muted" }, "No public names point at your WAN IP, proxy or LAN."),
+    others.length > 0 && h("p", { class: "small muted", style: "margin-top:10px" }, others.join(" · ")));
 }
 
 // --------------------------------------------------------------- findings

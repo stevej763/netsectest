@@ -87,6 +87,9 @@ sectest -c config.yaml serve          # http://localhost:8787
   `sqlite3 reports/sectest.db "DELETE FROM settings WHERE key='auth'"`, start it again and sign
   in with `SECTEST_PASSWORD`.
 * Scope is read-only in the browser. Edit `config.yaml` and reload the page.
+* The overview lists the public DNS names that point at your network (your WAN IP, a
+  `subdomains.proxy_ips` address or a LAN host), from the latest subdomain scan of each domain.
+  Names hosted elsewhere are only counted.
 * A finding is only marked fixed when a scan looked at that exact target again. A host
   that was switched off, or a port outside the scanned range, stays open.
 * Grades: A nothing high, at most 2 medium. B 3 or more medium. C 1-2 high. D 3 or more
