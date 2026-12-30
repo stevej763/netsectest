@@ -1,11 +1,12 @@
 import pytest
+from starlette.routing import Mount
 from starlette.testclient import TestClient
 
 from sectest.engine import Engine
 from sectest.findings import Finding, ScanResult, Severity
 from sectest.store import Store, finding_id
-from sectest.web.app import create_app, serve
-from sectest.web.auth import LOCKOUT, MAX_FAILURES, check_password, hash_password
+from sectest.web.app import PUBLIC, create_app, serve
+from sectest.web.auth import OVERALL, PER_ADDRESS, WINDOW, Limiter, check_password, hash_password
 from test_engine import CONFIG
 
 REDIS = Finding("lan.risky_port", Severity.HIGH, "192.168.1.31:6379/tcp", "redis 6379 open", evidence={"banner": "Redis"})
@@ -161,13 +162,60 @@ def test_logout_and_expiry(engine, clock):
     assert c.get("/api/overview").status_code == 401
 
 
-def test_lockout(engine, clock):
+def test_wrong_passwords_are_throttled_per_address(engine, clock):
     c = remote(engine, clock)
-    for _ in range(MAX_FAILURES):
+    for _ in range(PER_ADDRESS):
         assert login(c, "wrong").status_code == 401
+        clock.t += 60
+    r = login(c, "s3cret-default")
+    assert r.status_code == 429 and r.headers["retry-after"] == str(WINDOW - PER_ADDRESS * 60)
+    assert "Try again in 10 minutes" in r.json()["error"]
+    clock.t += WINDOW - PER_ADDRESS * 60 + 1  # only the oldest failure has aged out: one more try
+    assert login(c, "wrong").status_code == 401
     assert login(c, "s3cret-default").status_code == 429
-    clock.t += LOCKOUT + 1
+    clock.t += 60
     assert login(c, "s3cret-default").status_code == 204
+
+
+def test_password_change_counts_towards_the_limit(engine, clock):
+    c = remote(engine, clock)
+    assert login(c, "s3cret-default").status_code == 204
+    for _ in range(PER_ADDRESS):
+        assert choose(c, "wrong", "a-new-password").status_code == 400
+    assert choose(c, "s3cret-default", "a-new-password").status_code == 429
+
+
+def test_limiter_caps_all_addresses_together_and_clears_on_success(clock):
+    lim = Limiter(clock)
+    for i in range(OVERALL - 1):
+        lim.fail(f"10.0.0.{i}")
+    assert lim.wait_for("10.0.1.1") == 0
+    lim.fail("10.0.1.1")
+    assert lim.wait_for("10.0.1.2") == WINDOW  # nobody may try until the oldest failure ages out
+    clock.t += 1
+    assert lim.wait_for("10.0.1.2") == WINDOW - 1
+    lim2 = Limiter(clock)
+    for _ in range(PER_ADDRESS - 1):
+        lim2.fail("a")
+    lim2.succeed("a")
+    lim2.fail("a")
+    assert lim2.wait_for("a") == 0
+
+
+def test_every_route_needs_a_session_unless_public(engine, clock):
+    app = create_app(engine, "s3cret-default", "admin", clock)
+    c = TestClient(app, base_url="http://192.168.1.2:8787")
+    checked = 0
+    for route in app.app.routes:
+        if isinstance(route, Mount):
+            continue
+        path = route.path.replace("{fid}", FID).replace("{action}", "expected")
+        if route.path in PUBLIC:
+            continue
+        for method in route.methods - {"HEAD"}:
+            assert c.request(method, path, headers=WRITE, json={}).status_code == 401, (method, route.path)
+            checked += 1
+    assert checked >= 15  # a sanity check that the walk found the routes
 
 
 def test_no_password_means_no_sign_in(client):
