@@ -12,7 +12,8 @@ matters when changing the code.
 docker compose up -d --build           # dashboard; on a Mac .env sets COMPOSE_FILE to add docker-compose.mac.yml
 ```
 
-Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same version.
+Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same version, and run
+`uv lock` after changing dependencies (the image installs exactly what `uv.lock` says).
 `config.yaml`, `.env` and `reports/` are the user's own and git-ignored: don't edit them.
 
 ## Rules that must hold

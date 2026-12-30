@@ -36,8 +36,8 @@ credentials and CVE lookups, Pi-hole/DNS and VPN checks.
 ```bash
 cp config.example.yaml config.yaml   # edit scope, targets, domains
 mkdir -p reports                      # on Linux, or Docker creates it as root and the container can't write
-echo "SECTEST_PASSWORD=$(openssl rand -hex 16)" > .env   # first sign-in only; you then choose your own
-echo "SECTEST_PORT=8787" >> .env      # dashboard port; change it if 8787 is taken
+cp .env.example .env                  # set SECTEST_PASSWORD (openssl rand -hex 16): first sign-in only,
+                                      # you then choose your own. SECTEST_PORT changes the port (default 8787)
 docker compose up -d --build          # dashboard on http://<this machine>:8787
 
 # or from the command line; results show up in the dashboard too
@@ -49,7 +49,8 @@ docker compose run --rm sectest scope check 192.168.1.20
 
 The container uses `network_mode: host` and `NET_RAW` so nmap can see the real LAN
 (ARP discovery, MAC vendors, SYN scans). It runs as an unprivileged `sectest` user
-(uid 1000): only the nmap binary can send raw packets. Reports are written to
+(uid 1000): only the nmap binary can send raw packets. Docker checks `/api/health` every 30
+seconds, so `docker compose ps` shows whether the dashboard is up. Reports are written to
 `./reports/scan-<timestamp>.json` and `./reports/latest.json`, and the history to
 `./reports/sectest.db`.
 
@@ -131,13 +132,16 @@ scan page, and `scan all` leaves it out, because it takes minutes.
 
 ```bash
 python3.15 -m venv .venv && . .venv/bin/activate   # same Python as the Docker image
-pip install -e '.[dev]'
+pip install -e '.[dev]'                            # or, with uv: uv sync --extra dev
 pytest
 sectest -c config.yaml scan lan     # needs nmap installed locally
 ```
 
 Keep the venv's Python and the `FROM python:…` line in the `Dockerfile` on the same
-version. Your local nmap (e.g. from Homebrew) may be newer than the one in the image,
+version. The image installs the exact versions in `uv.lock`; after changing the dependencies in
+`pyproject.toml`, run `uv lock` (or, without uv installed,
+`docker run --rm -v "$PWD":/src -w /src --entrypoint sh python:3.15.3-slim-trixie -c 'pip install uv==0.14.0 && uv lock'`)
+and commit the lockfile. Your local nmap (e.g. from Homebrew) may be newer than the one in the image,
 so if a local scan and a container scan disagree, check that first.
 
 ## About the external scan

@@ -244,3 +244,9 @@ def test_traffic_page(tmp_path):
     assert latest["devices"][0]["findings"] == 1 and "checked" not in latest
     assert t["interface"] == "eth0" and t["dns_servers"] == ["192.168.1.5"] and len(t["history"]) == 2
     assert c.get("/api/config").json()["traffic"] == {"interface": "eth0", "duration": 60}
+
+
+def test_health_needs_no_session(engine, clock):
+    c = remote(engine, clock)
+    assert c.get("/api/health").json() == {"status": "ok"}
+    assert c.get("/api/overview").status_code == 401

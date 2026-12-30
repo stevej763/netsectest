@@ -56,7 +56,7 @@ def is_loopback(host: str) -> bool:
 
 
 # reachable without a session: the page shell (it shows the sign-in form) and the sign-in API
-PUBLIC = {"/", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
+PUBLIC = {"/", "/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
 
 
 class Guard:
@@ -452,6 +452,7 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
 
     app = Starlette(routes=[
         Route("/", index),
+        Route("/api/health", lambda _: JSONResponse({"status": "ok"})),
         Route("/api/auth/me", me),
         Route("/api/auth/login", login, methods=["POST"]),
         Route("/api/auth/logout", logout, methods=["POST"]),
