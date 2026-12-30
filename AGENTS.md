@@ -26,7 +26,8 @@ Tier 2 in shape (one user, SQLite, a small server), but in Python: see the excep
 docker compose up -d --build           # dashboard; on a Mac .env sets COMPOSE_FILE to add docker-compose.mac.yml
 ```
 
-Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same version.
+Keep `.venv`'s Python and `FROM python:…` in the Dockerfile on the same version, and run
+`uv lock` after changing dependencies (the image installs exactly what `uv.lock` says).
 `config.yaml`, `.env` and `reports/` are the user's own and git-ignored: don't edit them.
 
 ## Exceptions to the standards
