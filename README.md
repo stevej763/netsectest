@@ -80,8 +80,10 @@ sectest -c config.yaml serve          # http://localhost:8787
   `reports/sectest.db`, and from then on only it works: `SECTEST_PASSWORD` stays set but no
   longer signs in. Change it under *Scope & settings*; that signs out every other browser.
 * Sessions end after 12 hours unused, after 7 days in any case, and when the dashboard
-  restarts. Ten wrong passwords from one address lock it out for 15 minutes. Behind a reverse
-  proxy every visitor shares the proxy's address, so a lockout there locks you out too.
+  restarts. Wrong passwords are limited: 5 in 15 minutes from one address, and 20 in 15 minutes
+  from everyone together. Past a limit, sign-in is refused until the oldest of those failures is
+  15 minutes old, so tries come back one at a time rather than after a fixed lockout. Behind a
+  reverse proxy every visitor shares the proxy's address, so someone guessing there slows you down too.
 * The session cookie is only marked `Secure` when the dashboard itself serves HTTPS. Passwords
   are readable on plain HTTP: put it behind your TLS reverse proxy, and don't expose it to the
   internet.
