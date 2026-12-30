@@ -1,4 +1,4 @@
-FROM python:3.15-slim
+FROM python:3.15.3-slim-trixie
 
 # nmap and tcpdump get raw-socket access as a file capability, so nothing else in the container needs root.
 # NMAP_PRIVILEGED tells nmap (and sectest) to use it: SYN scans, ARP discovery, MAC vendors.
@@ -12,19 +12,19 @@ RUN apt-get update \
  && useradd --system --uid 1000 --create-home sectest
 ENV NMAP_PRIVILEGED=1
 
+# uv installs the exact versions in uv.lock into /app/.venv, so every build gets the same packages.
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_PROJECT_ENVIRONMENT=/app/.venv
 WORKDIR /app
-# Dependencies get their own layer, keyed only on pyproject.toml, so editing the code doesn't
-# reinstall them. The cache mount keeps pip's downloads between builds without putting them in the image.
-COPY pyproject.toml ./
-RUN --mount=type=cache,target=/root/.cache/pip \
-    python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" \
-      > /tmp/requirements.txt \
- && pip install -r /tmp/requirements.txt \
- && rm /tmp/requirements.txt
+# Dependencies get their own layer, keyed only on the lockfile, so editing the code doesn't
+# reinstall them. The cache mount keeps uv's downloads between builds without putting them in the image.
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
 
 COPY README.md ./
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/pip pip install --no-deps .
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-editable
+ENV PATH=/app/.venv/bin:$PATH
 
 # Config is mounted at /config/config.yaml, reports land in /reports.
 WORKDIR /data

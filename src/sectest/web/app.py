@@ -14,6 +14,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -56,7 +57,7 @@ def is_loopback(host: str) -> bool:
 
 
 # reachable without a session: the page shell (it shows the sign-in form) and the sign-in API
-PUBLIC = {"/", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
+PUBLIC = {"/", "/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
 
 
 class Guard:
@@ -398,6 +399,11 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
         res.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=req.url.scheme == "https")
         return res
 
+    def too_many(e: Locked) -> Response:
+        minutes = max(1, math.ceil(e.wait / 60))
+        return JSONResponse({"error": f"Too many failed attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}."},
+                            429, headers={"Retry-After": str(math.ceil(e.wait))})
+
     def credentials(body: dict, *keys: str) -> list[str]:
         values = [body.get(k) for k in keys]
         if not all(isinstance(v, str) for v in values):
@@ -420,9 +426,9 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
             token = await run_in_threadpool(auth.login, username, password, address(req))
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
-        except Locked:
+        except Locked as e:
             log.warning("sign-in refused from %s: too many failed attempts", address(req))
-            return JSONResponse({"error": "Too many failed attempts. Try again in 15 minutes."}, 429)
+            return too_many(e)
         if token is None:
             log.warning("sign-in failed from %s", address(req))
             await asyncio.sleep(FAIL_DELAY)
@@ -442,8 +448,9 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
             token = await run_in_threadpool(auth.change_password, current, new, address(req))
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
-        except Locked:
-            return JSONResponse({"error": "Too many failed attempts. Try again in 15 minutes."}, 429)
+        except Locked as e:
+            log.warning("password change refused from %s: too many failed attempts", address(req))
+            return too_many(e)
         log.info("password changed from %s; other sessions signed out", address(req))
         return signed_in(req, token)
 
@@ -452,6 +459,7 @@ def create_app(engine: Engine, password: str | None = None, username: str = "adm
 
     app = Starlette(routes=[
         Route("/", index),
+        Route("/api/health", lambda _: JSONResponse({"status": "ok"})),
         Route("/api/auth/me", me),
         Route("/api/auth/login", login, methods=["POST"]),
         Route("/api/auth/logout", logout, methods=["POST"]),
